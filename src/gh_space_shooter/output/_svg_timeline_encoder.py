@@ -288,23 +288,29 @@ def _tl_star_cycle(
     while count > 1 and ys[count - 1] == ys[count - 2]:
         count -= 1
     xs, ys = xs[:count], ys[:count]
-    moves = list(map(sub, ys[1:], ys))
-    falls = [move for move in moves if move > 0]
-    wraps = [index for index, move in enumerate(moves, 1) if move <= 0]
-    if not falls or max(falls) - min(falls) > 1e-6:
-        return None
+    # Stars reappear at exactly the top row. Built-ins scan the samples here,
+    # since there are hundreds of thousands of them.
+    wraps: list[int] = []
+    for _ in range(ys[1:].count(_STAR_TOP)):
+        wraps.append(ys.index(_STAR_TOP, wraps[-1] + 1 if wraps else 1))
     passes = [0, *wraps, count]
-    if any(xs[a:b].count(xs[a]) != b - a for a, b in zip(passes, passes[1:])):
+    moves = list(map(sub, ys[1:], ys))
+    fall = max(moves, default=0.0)
+    if fall <= 0:
         return None
+    for start, end in zip(passes, passes[1:]):
+        if fall - min(moves[start : end - 1], default=fall) > 1e-6:
+            return None
+        if xs[start:end].count(xs[start]) != end - start:
+            return None
 
     step = context.cell_size + context.cell_spacing
-    speed = falls[0] * step
+    speed = fall * step
     y0 = (ys[0] - _STAR_TOP) * step
     bottom = (SHIP_POSITION_Y + 4 - _STAR_TOP) * step
     period = wraps[1] - wraps[0] if len(wraps) > 1 else math.floor(bottom / speed) + 1
     if (
         any(b - a != period for a, b in zip(wraps, wraps[1:]))
-        or any(ys[wrap] != _STAR_TOP for wrap in wraps)
         or (wraps and count - wraps[-1] > period)
         or y0 < 0
     ):
