@@ -79,17 +79,25 @@ def numbers(text: str) -> list[float]:
 
 
 def motion_at(element: ET.Element, now: float, loop: float) -> tuple[float, float] | None:
-    """Position along the active animateMotion, travelled at constant speed."""
+    """Position along the active animateMotion; "by" motions add to earlier ones."""
     position = None
     for motion in element.findall(f"{SVG}animateMotion"):
         progress = _local_time(motion, now, loop)
-        if progress is not None:
-            target = motion.get("to")
-            if target is not None:
-                x, y = numbers(target)
-                position = x * progress, y * progress
-            else:
-                position = _along(motion.get("path", ""), progress)
+        if progress is None:
+            continue
+        distance = motion.get("by")
+        values = motion.get("values")
+        if distance is not None:
+            x, y = numbers(distance)
+            base_x, base_y = position or (0.0, 0.0)
+            position = base_x + x * progress, base_y + y * progress
+        elif values is not None:
+            assert motion.get("calcMode") == "discrete"
+            steps = values.split(";")
+            x, y = numbers(steps[int(progress * len(steps))])
+            position = x, y
+        else:
+            position = _along(motion.get("path", ""), progress)
     return position
 
 
@@ -129,17 +137,6 @@ def dots(path: str) -> list[tuple[float, float]]:
     """Points of a path made of ``Mx yz`` and ``mx yz`` dots."""
     points: list[tuple[float, float]] = []
     for command, arguments in re.findall(r"([Mm])([^Mmz]*)z", path):
-        x, y = numbers(arguments)
-        if command == "m":
-            x, y = points[-1][0] + x, points[-1][1] + y
-        points.append((x, y))
-    return points
-
-
-def star_dots(path: str) -> list[tuple[float, float]]:
-    """Top left corners of the squares in a path."""
-    points: list[tuple[float, float]] = []
-    for command, arguments in re.findall(r"([Mm])([^Mmhvz]*)h", path):
         x, y = numbers(arguments)
         if command == "m":
             x, y = points[-1][0] + x, points[-1][1] + y

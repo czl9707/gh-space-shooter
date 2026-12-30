@@ -34,7 +34,7 @@ from ..game.render_context import RenderContext
 from ..game.renderer import WATERMARK_TEXT
 from ..game.svg_timeline import ExplosionFrameState, SvgTimelineFrame
 from ._svg_entity_minifier import _tl_entity_minify
-from ._svg_shared import _tl_hex, _tl_num, _to_compact_name
+from ._svg_shared import _tl_hex, _tl_num
 from ._svg_tracks import (
     _tl_discrete_key_times,
     _tl_linear_breakpoints,
@@ -59,8 +59,8 @@ _TIE_SHIFT = 0.01
 # Constant-speed paths run this many frames early, so that a frame sampled at
 # its exact start is already past any jump due on that frame.
 _FRAME_LEAD = 0.004
-# The same in pixels, for stars.
-_STAR_LEAD = 0.03
+# The same for stars, whose times are written with fewer digits.
+_STAR_LEAD = 0.01
 # Explosion shapes are written this many times larger than drawn, which gives
 # sub-pixel precision without decimal points.
 _EXPLOSION_UNITS = 4
@@ -72,9 +72,6 @@ _SHOTS_PER_PATH = 16
 
 # Reduces the travel that stands for waiting to a fraction of a pixel.
 _TIME_SHRINK = 100000
-
-# Passes of one star from which naming their common text pays off.
-_MIN_SHARED_PASSES = 6
 
 # Flashes are stacked in cells taller than the canvas, so that at most one shows.
 _CELL = 250
@@ -130,7 +127,8 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
 
     body: list[str] = [
         f'<rect width="{width}" height="{height}" fill="{_tl_hex(context.background_color)}">'
-        f'<animate id="m" attributeName="x" begin="0;m.end" dur="{_tl_seconds(count, frame_duration)}"/>'
+        f'<animate id="m" attributeName="x" begin="0;m.end" '
+        f'dur="{_tl_seconds(count, frame_duration)}"/>'
         "</rect>"
     ]
     # Fragments referred to from inside attribute values; unused ones are dropped.
@@ -142,7 +140,7 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
         "f": _FLASH_STEP,
         "z": _tl_enemy_outline(context),
     }
-    body.extend(_tl_star_elements(frames, context, frame_duration, entities))
+    body.extend(_tl_star_elements(frames, context, frame_duration))
     body.extend(_tl_enemy_elements(timeline.enemies, context, count, frame_duration))
     body.extend(_tl_explosion_elements(timeline.blasts, context, count, frame_duration))
     body.extend(_tl_bullet_elements(timeline.flights, context, count, frame_duration))
@@ -225,16 +223,12 @@ def _tl_begin_list(starts: Iterable[int], frame_duration: int) -> str:
 
 
 def _tl_star_elements(
-    frames: list[SvgTimelineFrame],
-    context: RenderContext,
-    frame_duration: int,
-    entities: dict[str, str],
+    frames: list[SvgTimelineFrame], context: RenderContext, frame_duration: int
 ) -> list[str]:
     templates = frames[0].star_templates
     if any(not len(frame.star_xs) == len(frame.star_ys) == len(templates) for frame in frames):
         raise ValueError("SVG star position count changed between frames")
 
-    shared: dict[str, str] = {}
     elements: list[str] = []
     columns = zip(*(frame.star_xs for frame in frames))
     rows = zip(*(frame.star_ys for frame in frames))
@@ -247,27 +241,14 @@ def _tl_star_elements(
             position = _tl_star_position(xs[0], ys[0], context)
             elements.append(f'<path d="M{position}{dot}" {fill}/>')
             continue
-        # Dots are followed by another move in every shared path.
-        reference = f"&o{size};"
-        entities[reference[1:-1]] = f"{dot}m"
-        cycle = _tl_star_cycle(xs, ys, context, frame_duration, reference, shared)
-        if cycle:
-            path, motion = cycle
-        else:
-            path = f"M0 0{dot}"
-            motion = _tl_star_samples(xs, ys, context, frame_duration)
-        elements.append(f'<path d="{path}" {fill}>{motion}</path>')
+        motion = _tl_star_cycle(xs, ys, context, frame_duration) or _tl_star_samples(
+            xs, ys, context, frame_duration
+        )
+        elements.append(f'<path d="M0 0{dot}" {fill}>{motion}</path>')
     if not elements:
         return []
-    entities.update((reference[1:-1], text) for text, reference in shared.items())
-    # Path coordinates start at the row where stars reappear. Dots waiting above
-    # that row are covered with background.
     top = _tl_num(round(context.get_cell_position(0, _STAR_TOP)[1] + _STAR_SHIFT, 2))
-    cover = f'fill="{_tl_hex(context.background_color)}"'
-    return [
-        f'<g transform="translate(0 {top})">{"".join(elements)}'
-        f'<path d="M0-{top}H{frames[0].width}V0H0" {cover}/></g>'
-    ]
+    return [f'<g transform="translate(0 {top})">{"".join(elements)}</g>']
 
 
 def _tl_star_position(x: float, y: float, context: RenderContext) -> str:
@@ -277,21 +258,15 @@ def _tl_star_position(x: float, y: float, context: RenderContext) -> str:
 
 
 def _tl_star_cycle(
-    xs: Sequence[float],
-    ys: Sequence[float],
-    context: RenderContext,
-    frame_duration: int,
-    dot: str,
-    shared: dict[str, str],
-) -> tuple[str, str] | None:
-    """Describe a falling star as a tall column of dots that slides down once.
+    xs: Sequence[float], ys: Sequence[float], context: RenderContext, frame_duration: int
+) -> str:
+    """Describe a falling star as two motions that add up.
 
-    Each pass has its own dot, one screen above the previous one, so only one
-    dot is on the canvas at a time and the browser animates a single straight
-    line. Following one path from pass to pass instead would make it measure
-    the whole path on every update. Returns the shape and its motion, or None
-    when the samples are not such a fall. ``shared`` maps text shared between
-    shapes to its entity reference.
+    One repeats the same fall for every pass, the other holds a new column for
+    each. Browsers then animate short values and draw a plain rectangle, which
+    is cheaper than following a path through all passes, and also cheaper than
+    sliding one shape with a dot for every pass. Returns "" when the samples
+    are not such a fall.
     """
     # The game holds its final state for a few frames. Stars drift through that
     # hold just as they drift across the loop.
@@ -308,12 +283,12 @@ def _tl_star_cycle(
     moves = list(map(sub, ys[1:], ys))
     fall = max(moves, default=0.0)
     if fall <= 0:
-        return None
+        return ""
     for start, end in zip(passes, passes[1:]):
         if fall - min(moves[start : end - 1], default=fall) > 1e-6:
-            return None
+            return ""
         if xs[start:end].count(xs[start]) != end - start:
-            return None
+            return ""
 
     step = context.cell_size + context.cell_spacing
     speed = fall * step
@@ -325,38 +300,29 @@ def _tl_star_cycle(
         or (wraps and count - wraps[-1] > period)
         or y0 < 0
     ):
-        return None
+        return ""
 
     first_frames = wraps[0] if wraps else max(count, math.floor((bottom - y0) / speed) + 1)
-    # Derive the speed from the rounded pass length so that every full pass
-    # takes exactly ``period`` frames and errors do not accumulate.
+    if first_frames > period:
+        return ""
+    # Derive the speed from the rounded pass length so that errors do not
+    # accumulate. Being a hair ahead puts a star that is sampled at its exact
+    # wrap frame back at the top.
     end = round(period * speed, 1)
     pace = end / period
-    first_end = round(y0 + first_frames * pace, 1)
-    # The first pass is joined midway. Being a hair ahead puts a star that is
-    # sampled at its exact wrap frame back at the top.
-    head_start = (first_end + _STAR_LEAD) / pace - first_frames
-
+    head_start = period - first_frames + _STAR_LEAD
+    # Wrapping overshoots by a fraction of a frame, which only the first pass,
+    # joined midway, does not share.
+    shift = _tl_num(round(y0 - head_start * pace, 1))
     columns = [math.floor(context.padding + xs[index] * step) for index in (0, *wraps)]
-    offsets = [b - a for a, b in zip(columns, columns[1:])]
-    path = f"M{columns[0]} 0{dot}"
-    if offsets:
-        path += f"{offsets[0]}{_tl_num(-first_end)}{dot}"
-        # The text between two columns is the same for every pass.
-        between = f"{_tl_num(-end)}{dot}"
-        if len(offsets) >= _MIN_SHARED_PASSES:
-            between = shared.setdefault(between, f"&s{_to_compact_name(len(shared))};")
-        path += "".join(f"{offset}{between}" for offset in offsets[1:])
-    # Whole seconds are short to write. They keep the star away for less than a
-    # second before its cycle starts over.
-    length = first_end + len(wraps) * end
-    seconds = math.ceil(length / pace * frame_duration / 1000)
-    distance = _tl_num(round(seconds * 1000 / frame_duration * pace, 2))
+    values = ";".join([f"{columns[0]},{shift}", *(f"{column},0" for column in columns[1:])])
+    begin = _tl_num(round(-head_start * frame_duration / 1000, 4))
+    # A "by" motion is added to the one before it.
     return (
-        f"{path}0 0",
-        f'<animateMotion to="0,{distance}" '
-        f'begin="{_tl_num(round(-head_start * frame_duration / 1000, 4))}" '
-        f'dur="{seconds}" repeatCount="indefinite"/>',
+        f'<animateMotion values="{values}" calcMode="discrete" begin="{begin}" '
+        f'dur="{_tl_seconds(period * len(columns), frame_duration)}" repeatCount="indefinite"/>'
+        f'<animateMotion by="0,{_tl_num(end)}" begin="{begin}" '
+        f'dur="{_tl_seconds(period, frame_duration)}" repeatCount="indefinite"/>'
     )
 
 
@@ -759,7 +725,8 @@ def _tl_moving_blasts(
             f'values="{scales}" {timing}/>'
             f'<animate attributeName="stroke" values="{";".join(c for c, _ in strokes)}" '
             f'{phases} {timing}/>'
-            f'<animate attributeName="stroke-width" values="{";".join(str(w) for _, w in strokes)}" '
+            f'<animate attributeName="stroke-width" '
+            f'values="{";".join(str(w) for _, w in strokes)}" '
             f'{phases} {timing}/></path>'
         )
     return elements
@@ -779,7 +746,8 @@ def _tl_bullet_symbol(context: RenderContext) -> str:
         ((i + 1) * BULLET_TRAIL_SPACING * step, 0.0, (i + 1) / BULLET_TRAILING_LENGTH / 2)
         for i in range(BULLET_TRAILING_LENGTH)
     ]
-    rects.extend((0.0, offset, fade) for offset, fade in ((0.6, 0.3), (0.4, 0.4), (0.2, 0.5), (0.0, 1.0)))
+    glow = ((0.6, 0.3), (0.4, 0.4), (0.2, 0.5), (0.0, 1.0))
+    rects.extend((0.0, offset, fade) for offset, fade in glow)
     parts: list[str] = []
     for center, offset, fade in rects:
         # Bullets are centred on whole pixels, so columns are known up front.
@@ -841,7 +809,8 @@ def _tl_bullet_elements(
     return [
         f'<g transform="matrix({step} 0 0 -{_tl_num(scale)} '
         f'{context.padding + context.cell_size // 2} {_tl_num(round(top, 4))})">'
-        f'<defs><g id="b" transform="scale({_tl_num(1 / step)} -{_tl_num(1 / scale)})">{_tl_bullet_symbol(context)}'
+        f'<defs><g id="b" transform="scale({_tl_num(1 / step)} -{_tl_num(1 / scale)})">'
+        f'{_tl_bullet_symbol(context)}'
         f'</g></defs>{"".join(elements)}</g>'
     ]
 
