@@ -15,6 +15,7 @@ restarts itself, so an animation is only active while it has something to do.
 Stars run on their own cycles and keep drifting when the game loops.
 """
 
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -408,27 +409,38 @@ def _tl_enemy_elements(
     sleeps until its first hit and ends when its whole wave is gone, from where
     a single animation keeps the wave hidden.
     """
-    survivors = [cell for cell, track in enemies.items() if track[-1][1]]
+    if not enemies:
+        return []
+    # Enemies inherit the most common colour.
+    colors = Counter(_tl_enemy_color(track[0][1], context) for track in enemies.values())
+    common = colors.most_common(1)[0][0]
+
+    def path(cell: tuple[int, int], end: int) -> str:
+        return _tl_enemy_path(
+            cell, enemies[cell], context, end, frame_count, frame_duration, common
+        )
+
+    survivors = sorted(cell for cell, track in enemies.items() if track[-1][1])
     fallen = sorted(
         (cell for cell, track in enemies.items() if not track[-1][1]),
         key=lambda cell: (enemies[cell][-1][0], cell),
     )
-    elements = [
-        _tl_enemy_path(cell, enemies[cell], context, frame_count, frame_duration)
-        for cell in sorted(survivors)
-    ]
+    elements = [path(cell, frame_count) for cell in survivors]
     for offset in range(0, len(fallen), _ENEMY_WAVE_SIZE):
         wave = fallen[offset : offset + _ENEMY_WAVE_SIZE]
         cleared = enemies[wave[-1]][-1][0]
-        paths = "".join(
-            _tl_enemy_path(cell, enemies[cell], context, cleared, frame_duration)
-            for cell in wave
-        )
         elements.append(
-            f'<g>{paths}<set attributeName="display" to="none" '
+            f'<g>{"".join(path(cell, cleared) for cell in wave)}'
+            f'<set attributeName="display" to="none" '
             f'begin="{_tl_begin_list([cleared], frame_duration)}" end="m.end"/></g>'
         )
-    return elements
+    return [f'<g fill="{common}">{"".join(elements)}</g>']
+
+
+def _tl_enemy_color(health: int, context: RenderContext) -> str:
+    if not health:
+        return _GONE
+    return _tl_hex(context.enemy_colors.get(health, context.enemy_colors[1]))
 
 
 def _tl_enemy_path(
@@ -436,30 +448,45 @@ def _tl_enemy_path(
     track: list[tuple[int, int]],
     context: RenderContext,
     end: int,
+    frame_count: int,
     frame_duration: int,
+    inherited: str,
 ) -> str:
-    """One enemy, animated from its first hit up to frame ``end``."""
-    colors = [
-        _tl_hex(context.enemy_colors.get(health, context.enemy_colors[1])) if health else _GONE
-        for _, health in track
-    ]
+    """One enemy, animated from its first hit until at least frame ``end``."""
+    colors = [_tl_enemy_color(health, context) for _, health in track]
     steps = [(frame, color) for (frame, _), color in zip(track[1:], colors[1:]) if frame < end]
     x, y = context.get_cell_position(*cell)
-    path = f'<path d="M{_tl_num(x + 1)} {_tl_num(y)}&z;" fill="{colors[0]}"'
+    path = f'<path d="M{_tl_num(x + 1)} {_tl_num(y)}&z;"'
+    if colors[0] != inherited:
+        path += f' fill="{colors[0]}"'
     if not steps:
         return f"{path}/>"
     start = steps[0][0]
-    begin = _tl_begin_list([start], frame_duration)
-    duration = _tl_seconds(end - start, frame_duration)
+
+    # The animation may outlast the wave, which is hidden by then, but not the
+    # loop. Whole seconds are short to write.
+    spans = [float(end - start)]
+    rounded = math.ceil((end - start) * frame_duration / 1000) * 1000 / frame_duration
+    if start + rounded <= frame_count:
+        spans.insert(0, rounded)
+    choices = [
+        (_tl_enemy_key_times(steps, span), _tl_seconds(span, frame_duration)) for span in spans
+    ]
+    key_times, duration = min(choices, key=lambda choice: sum(map(len, choice)))
+    timing = f'begin="{_tl_begin_list([start], frame_duration)}" dur="{duration}"'
     if len(steps) == 1:
-        animate = f'<set attributeName="fill" to="{steps[0][1]}" begin="{begin}" dur="{duration}"/>'
-    else:
-        key_times = _tl_discrete_key_times([frame - start for frame, _ in steps], end - start)
-        animate = (
-            f'<animate attributeName="fill" values="{";".join(color for _, color in steps)}" '
-            f'keyTimes="{key_times}" calcMode="discrete" begin="{begin}" dur="{duration}"/>'
-        )
-    return f"{path}>{animate}</path>"
+        return f'{path}><set attributeName="fill" to="{steps[0][1]}" {timing}/></path>'
+    values = ";".join(color for _, color in steps)
+    return (
+        f'{path}><animate attributeName="fill" values="{values}" '
+        f'keyTimes="{key_times}" calcMode="discrete" {timing}/></path>'
+    )
+
+
+def _tl_enemy_key_times(steps: list[tuple[int, str]], span: float) -> str:
+    if len(steps) == 1:
+        return ""
+    return _tl_discrete_key_times([frame - steps[0][0] for frame, _ in steps], span)
 
 
 def _tl_discrete_track(
@@ -777,7 +804,7 @@ def _tl_bullet_elements(
             shots = [
                 (
                     flight.start - start,
-                    _tl_num(context.get_cell_position(flight.x, 0)[0] + context.cell_size // 2),
+                    _tl_num(flight.x),
                     [round((origin - y) / speed, 3) for y in flight.ys],
                 )
                 for flight in slot[index * _SHOTS_PER_PATH : (index + 1) * _SHOTS_PER_PATH]
@@ -792,8 +819,9 @@ def _tl_bullet_elements(
     top = context.get_cell_position(0, origin)[1] + context.cell_size // 2
     scale = round(speed * step, 5)
     return [
-        f'<g transform="matrix(1 0 0 -{_tl_num(scale)} 0 {_tl_num(round(top, 4))})">'
-        f'<defs><g id="b" transform="scale(1 -{_tl_num(1 / scale)})">{_tl_bullet_symbol(context)}'
+        f'<g transform="matrix({step} 0 0 -{_tl_num(scale)} '
+        f'{context.padding + context.cell_size // 2} {_tl_num(round(top, 4))})">'
+        f'<defs><g id="b" transform="scale({_tl_num(1 / step)} -{_tl_num(1 / scale)})">{_tl_bullet_symbol(context)}'
         f'</g></defs>{"".join(elements)}</g>'
     ]
 

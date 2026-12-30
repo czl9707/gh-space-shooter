@@ -90,17 +90,18 @@ class Decoded:
             if g.get("stroke-linecap")
             for flash in g.findall(f"{SVG}g/{SVG}g")
         ]
-        self.enemies = [
-            (g, path)
-            for g in groups
-            if not g.get("stroke-linecap")
-            for path in g.findall(f"{SVG}path")
-        ]
-        self.enemies += [
-            (None, path)
-            for path in scene.findall(f"{SVG}path")
-            if "h11v1h1v11" in path.get("d", "")
-        ]
+        # Enemies share a group, in which each wave has its own.
+        self.enemies, self.enemy_fill = [], None
+        for enemies in groups:
+            if enemies.get("stroke-linecap"):
+                continue
+            self.enemy_fill = enemies.get("fill")
+            self.enemies = [(None, path) for path in enemies.findall(f"{SVG}path")]
+            self.enemies += [
+                (wave, path)
+                for wave in enemies.findall(f"{SVG}g")
+                for path in wave.findall(f"{SVG}path")
+            ]
 
     def time(self, index):
         return index * self.duration / 1000 + NUDGE
@@ -111,7 +112,7 @@ class Decoded:
         for group, path in self.enemies:
             if group is not None and value_at(group, "display", now, self.loop) == "none":
                 continue
-            fill = value_at(path, "fill", now, self.loop)
+            fill = value_at(path, "fill", now, self.loop) or self.enemy_fill
             if fill != "#0000":
                 x, y = numbers(path.get("d"))[:2]
                 shown[(x - 1, y)] = fill
@@ -119,8 +120,10 @@ class Decoded:
 
     def bullets_at(self, index):
         points = (motion_at(use, self.time(index), self.loop) for use in self.bullets)
-        _, _, _, scale, _, top = self.bullet_matrix or [0.0] * 6
-        return sorted((x, top + y * scale) for x, y in filter(None, points) if y > -98)
+        scale_x, _, _, scale_y, left, top = self.bullet_matrix or [0.0] * 6
+        return sorted(
+            (left + x * scale_x, top + y * scale_y) for x, y in filter(None, points) if y > -98
+        )
 
     def explosions_at(self, index):
         """Active explosions as (centre or None, colour, width, dots)."""
