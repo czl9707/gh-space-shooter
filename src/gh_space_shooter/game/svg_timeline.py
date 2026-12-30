@@ -102,21 +102,23 @@ def _star_template_states(game_state: "GameState") -> tuple[StarTemplateState, .
 def _enemy_states(
     game_state: "GameState", previous: SvgTimelineFrame | None
 ) -> tuple[EnemyFrameState, ...]:
-    # Enemies never move and only lose health or disappear, so equal healths
-    # mean an identical tuple.
-    if previous is not None and list(map(_enemy_health, game_state.enemies)) == list(
-        map(_enemy_health, previous.enemies)
-    ):
-        return previous.enemies
-    return tuple(
-        EnemyFrameState(
-            id=enemy.enemy_id,
-            x=enemy.x,
-            y=enemy.y,
-            health=enemy.health,
-        )
-        for enemy in game_state.enemies
-    )
+    # Enemies never move, keep their order, and only lose health or disappear.
+    # Equal healths therefore mean an identical tuple, and after a hit every
+    # other enemy can keep its previous state.
+    known = previous.enemies if previous is not None else ()
+    enemies = game_state.enemies
+    if list(map(_enemy_health, enemies)) == list(map(_enemy_health, known)):
+        return known
+    states: list[EnemyFrameState] = []
+    remaining = iter(known)
+    for enemy in enemies:
+        state = next((state for state in remaining if state.id == enemy.enemy_id), None)
+        if state is None or state.health != enemy.health:
+            state = EnemyFrameState(
+                id=enemy.enemy_id, x=enemy.x, y=enemy.y, health=enemy.health
+            )
+        states.append(state)
+    return tuple(states)
 
 
 def _bullet_states(game_state: "GameState") -> tuple[BulletFrameState, ...]:
