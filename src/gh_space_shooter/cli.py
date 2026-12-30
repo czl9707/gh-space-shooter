@@ -50,7 +50,7 @@ def main(
         "--output",
         "-out",
         "-o",
-        help="Generate animated visualization (GIF or WebP)",
+        help="Generate animated visualization (GIF, WebP, or SVG)",
     ),
     write_dataurl_to: str = typer.Option(
         None,
@@ -76,7 +76,7 @@ def main(
     watermark: bool = typer.Option(
         False,
         "--watermark",
-        help="Add watermark to the GIF",
+        help="Add watermark to the animation",
     ),
 ) -> None:
     """

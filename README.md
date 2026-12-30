@@ -8,7 +8,7 @@ Transform your GitHub contribution graph into an epic space shooter game!
 
 ### Onetime Generation
 
-A [web interface](https://gh-space-shooter.kiyo-n-zane.com) is available for on-demand GIF generation without installing anything locally. 
+A [web interface](https://gh-space-shooter.kiyo-n-zane.com) is available for on-demand animation generation without installing anything locally.
 
 ### GitHub Action
 
@@ -100,7 +100,7 @@ pip install -e .
 
 ## CLI Usage
 
-### Generate Your Game Animation (GIF or WebP)
+### Generate Your Game Animation (GIF, WebP, or SVG)
 
 Transform your GitHub contributions into an epic space shooter!
 
@@ -112,9 +112,10 @@ gh-space-shooter <username>
 gh-space-shooter torvalds
 gh-space-shooter octocat
 
-# Specify custom output filename (GIF or WebP)
+# Specify custom output filename
 gh-space-shooter torvalds --output my-epic-game.gif
 gh-space-shooter torvalds -o my-game.webp
+gh-space-shooter torvalds -o my-game.svg
 
 # Choose enemy attack strategy
 gh-space-shooter torvalds --strategy row      # Enemies attack in rows
@@ -134,6 +135,10 @@ This creates an animated GIF showing:
 - Enemy attack patterns based on your chosen strategy
 - Smooth animations with randomized particle effects
 - Your contribution stats displayed in the console
+
+SVG output uses animated vector elements and is designed to be smaller and faster
+to encode than lossless raster animations. It may differ slightly at the pixel
+level from GIF or lossless WebP rendering.
 
 ### Advanced Options
 

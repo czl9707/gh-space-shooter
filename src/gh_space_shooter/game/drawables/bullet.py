@@ -25,6 +25,7 @@ class Bullet(Drawable):
             x: Week position where bullet is fired (0-51)
             game_state: Reference to game state for collision detection and self-removal
         """
+        self.bullet_id = game_state.allocate_bullet_id()
         self.x = x
         self.y: float = SHIP_POSITION_Y - 1
         self.game_state = game_state

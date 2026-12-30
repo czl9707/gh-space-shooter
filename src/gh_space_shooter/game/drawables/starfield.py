@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from ..render_context import RenderContext
 
 class Star(TypedDict):
+    id: int
     x: float
     y: float
     brightness: float
@@ -26,7 +27,7 @@ class Starfield(Drawable):
         """Initialize the starfield with random stars."""
         self.stars: list[Star] = []
         # Generate about 100 stars across the play area
-        for _ in range(100):
+        for star_id in range(100):
             # Random position across the entire grid area
             x = random.uniform(-2, NUM_WEEKS + 2)
             y = random.uniform(-2, SHIP_POSITION_Y + 4)
@@ -37,7 +38,14 @@ class Starfield(Drawable):
             # Speed: slower for dimmer (farther) stars (in cells per second)
             speed = STAR_SPEED_MIN + (brightness * (STAR_SPEED_MAX - STAR_SPEED_MIN))
             self.stars.append(
-                {"x": x, "y": y, "brightness": brightness, "size": size, "speed": speed}
+                {
+                    "id": star_id,
+                    "x": x,
+                    "y": y,
+                    "brightness": brightness,
+                    "size": size,
+                    "speed": speed,
+                }
             )
 
     def animate(self, delta_time: float) -> None:

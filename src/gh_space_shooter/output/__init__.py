@@ -6,6 +6,7 @@ from typing import Any
 
 from .base import OutputProvider
 from .gif_provider import GifOutputProvider
+from .svg_provider import SvgOutputProvider
 from .webp_provider import WebPOutputProvider
 from .webp_dataurl_provider import WebpDataUrlOutputProvider
 
@@ -27,6 +28,11 @@ _OUTPUT_FORMATS: dict[str, OutputFormatSpec] = {
         extension=".webp",
         media_type="image/webp",
         provider_class=WebPOutputProvider,
+    ),
+    "svg": OutputFormatSpec(
+        extension=".svg",
+        media_type="image/svg+xml",
+        provider_class=SvgOutputProvider,
     ),
 }
 
@@ -89,6 +95,7 @@ __all__ = [
     "OutputFormatSpec",
     "OutputProvider",
     "GifOutputProvider",
+    "SvgOutputProvider",
     "WebPOutputProvider",
     "WebpDataUrlOutputProvider",
     "resolve_output_provider",

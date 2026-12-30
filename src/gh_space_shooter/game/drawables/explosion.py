@@ -34,6 +34,7 @@ class Explosion(Drawable):
             size: "small" for bullet hits, "large" for enemy destruction
             game_state: Reference to game state for self-removal
         """
+        self.explosion_id = game_state.allocate_explosion_id()
         self.x = x
         self.y = y
         self.game_state = game_state

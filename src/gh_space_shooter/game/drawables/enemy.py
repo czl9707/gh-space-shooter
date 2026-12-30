@@ -25,6 +25,7 @@ class Enemy(Drawable):
             health: Initial health/lives (1-4)
             game_state: Reference to game state for self-removal when destroyed
         """
+        self.enemy_id = f"{x}:{y}"
         self.x = x
         self.y = y
         self.health = health

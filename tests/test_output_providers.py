@@ -5,6 +5,7 @@ import pytest
 
 from gh_space_shooter.output import (
     GifOutputProvider,
+    SvgOutputProvider,
     WebPOutputProvider,
     media_type_for_output_format,
     output_path_for_format,
@@ -89,20 +90,28 @@ def test_resolve_case_insensitive():
     assert isinstance(provider, WebPOutputProvider)
 
 
-def test_supported_output_formats_only_includes_gif_webp() -> None:
-    assert supported_output_formats() == ("gif", "webp")
+def test_supported_output_formats() -> None:
+    assert supported_output_formats() == ("gif", "webp", "svg")
 
 
 def test_media_type_for_output_format() -> None:
     assert media_type_for_output_format("gif") == "image/gif"
     assert media_type_for_output_format("webp") == "image/webp"
+    assert media_type_for_output_format("svg") == "image/svg+xml"
 
 
 def test_media_type_for_output_format_raises_on_invalid() -> None:
     with pytest.raises(ValueError, match="Invalid format"):
-        media_type_for_output_format("svg")
+        media_type_for_output_format("invalid")
 
 
 def test_output_path_for_format() -> None:
     assert output_path_for_format("gif", base_name="demo") == "demo.gif"
     assert output_path_for_format("webp", base_name="demo") == "demo.webp"
+    assert output_path_for_format("svg", base_name="demo") == "demo.svg"
+
+
+def test_resolve_svg_provider():
+    provider = resolve_output_provider("output.svg")
+
+    assert isinstance(provider, SvgOutputProvider)

@@ -472,19 +472,27 @@
                         <option value="row">Row</option>
                     </select>
                 </div>
+                <div class="form-group">
+                    <label for="format">Output Format</label>
+                    <select id="format" name="format">
+                        <option value="gif">GIF</option>
+                        <option value="webp">WebP</option>
+                        <option value="svg">SVG</option>
+                    </select>
+                </div>
             </div>
             
-            <button class="btn" id="submitBtn" onclick="generationHandler()">Generate GIF</button>
+            <button class="btn" id="submitBtn" onclick="generationHandler()">Generate Animation</button>
 
             <div id="skeleton">
-                <span>Generating your GIF... This may take a moment.</span>
+                <span>Generating your animation... This may take a moment.</span>
             </div>
-            <div id="error">Failed to generate GIF</div>
-            <img id="gifImage" alt="Space Shooter GIF">
+            <div id="error">Failed to generate animation</div>
+            <img id="gifImage" alt="Space Shooter animation">
             
             <div class="row actions">
                 <a id="gifImageDownload" download>
-                    <button class="btn">Download GIF</button>
+                    <button class="btn">Download Animation</button>
                 </a>
                 <button class="btn btn--secondary" onclick="shareHandler()">
                     Share
@@ -515,22 +523,25 @@
 
         let currentBlob = null;
         let currentUsername = '';
+        let currentFormat = 'gif';
 
         async function generationHandler() {
             const username = document.getElementById('username').value.trim();
             const strategy = document.getElementById('strategy').value;
+            const outputFormat = document.getElementById('format').value;
 
             if (!username) return;
 
             main.dataset.state = 'generating';
             currentUsername = username;
+            currentFormat = outputFormat;
 
             try {
-                const response = await fetch(`/api/generate?username=${encodeURIComponent(username)}&strategy=${encodeURIComponent(strategy)}`);
+                const response = await fetch(`/api/generate?username=${encodeURIComponent(username)}&strategy=${encodeURIComponent(strategy)}&format=${encodeURIComponent(outputFormat)}`);
 
                 if (!response.ok) {
                     const data = await response.json();
-                    throw new Error(data.detail || 'Failed to generate GIF');
+                    throw new Error(data.detail || 'Failed to generate animation');
                 }
 
                 currentBlob = await response.blob();
@@ -538,7 +549,7 @@
 
                 gifImage.src = url;
                 downloadLink.href = url;
-                downloadLink.download = `${username}-space-shooter.gif`;
+                downloadLink.download = `${username}-space-shooter.${outputFormat}`;
                 main.dataset.state = 'success';
             } catch (err) {
                 error.textContent = err.message;
@@ -552,7 +563,7 @@
             const shareData = {
                 title: 'GitHub Space Shooter',
                 text: `Check out my GitHub contribution graph as a space shooter!`,
-                files: [new File([currentBlob], `${currentUsername}-space-shooter.gif`, { type: 'image/gif' })]
+                files: [new File([currentBlob], `${currentUsername}-space-shooter.${currentFormat}`, { type: currentBlob.type })]
             };
 
             if (navigator.canShare && navigator.canShare(shareData)) {

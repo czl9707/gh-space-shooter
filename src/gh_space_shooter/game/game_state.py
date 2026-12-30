@@ -27,8 +27,20 @@ class GameState(Drawable):
         self.enemies: List[Enemy] = []
         self.bullets: List[Bullet] = []
         self.explosions: List[Explosion] = []
+        self._bullet_id_counter = 0
+        self._explosion_id_counter = 0
 
         self._initialize_enemies(contribution_data)
+
+    def allocate_bullet_id(self) -> int:
+        bullet_id = self._bullet_id_counter
+        self._bullet_id_counter += 1
+        return bullet_id
+
+    def allocate_explosion_id(self) -> int:
+        explosion_id = self._explosion_id_counter
+        self._explosion_id_counter += 1
+        return explosion_id
 
     def _initialize_enemies(self, contribution_data: ContributionData):
         """Create enemies based on contribution levels."""

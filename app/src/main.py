@@ -13,6 +13,11 @@ from fastapi.templating import Jinja2Templates
 from gh_space_shooter.animation_pipeline import encode_animation
 from gh_space_shooter.game import ColumnStrategy, RandomStrategy, RowStrategy, BaseStrategy
 from gh_space_shooter.github_client import GitHubAPIError, GitHubClient
+from gh_space_shooter.output import (
+    media_type_for_output_format,
+    output_path_for_format,
+    supported_output_formats,
+)
 
 load_dotenv()
 
@@ -29,7 +34,9 @@ STRATEGY_MAP: dict[str, type[BaseStrategy]] = {
 }
 
 
-def generate_gif(username: str, strategy: str, token: str) -> bytes:
+def generate_animation(
+    username: str, strategy: str, output_format: str, token: str
+) -> bytes:
     """Generate a space shooter animation for a GitHub user."""
     with GitHubClient(token) as client:
         data = client.get_contribution_graph(username)
@@ -40,7 +47,7 @@ def generate_gif(username: str, strategy: str, token: str) -> bytes:
     return encode_animation(
         data=data,
         strategy=strat,
-        output_path="output.gif",
+        output_path=output_path_for_format(output_format),
         fps=25,
         watermark=True,
         max_frames=250,
@@ -56,6 +63,7 @@ async def index(request: Request):
 async def generate(
     username: str = Query(..., min_length=1, description="GitHub username"),
     strategy: str = Query("random", description="Animation strategy"),
+    output_format: str = Query("gif", alias="format", description="Output format"),
 ):
     """Generate and return a space shooter animation."""
     token = os.getenv("GH_TOKEN")
@@ -68,14 +76,22 @@ async def generate(
             detail=f"Invalid strategy. Choose from: {', '.join(STRATEGY_MAP.keys())}",
         )
 
+    output_format = output_format.lower()
+    if output_format not in supported_output_formats():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid format. Choose from: {', '.join(supported_output_formats())}",
+        )
+
     try:
-        encoded = generate_gif(username, strategy, token)
+        encoded = generate_animation(username, strategy, output_format, token)
+        extension = output_path_for_format(output_format).rsplit(".", 1)[-1]
         return Response(
             content=encoded,
-            media_type="image/gif",
+            media_type=media_type_for_output_format(output_format),
             headers={
                 "Response-Type": "blob",
-                "Content-Disposition": f"inline; filename={username}-space-shooter.gif"
+                "Content-Disposition": f"inline; filename={username}-space-shooter.{extension}"
             },
         )
     except ValueError as e:
