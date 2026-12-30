@@ -13,14 +13,17 @@ def generate_svg_timeline_frames(
     animator: Animator, max_frames: int | None = None
 ) -> Iterator[SvgTimelineFrame]:
     """Build object-based SVG timeline snapshots from an animator timeline."""
+    frame: SvgTimelineFrame | None = None
     for renderer, game_state, elapsed_ms in _iter_svg_timeline(animator, max_frames):
-        yield snapshot_svg_timeline_frame(
+        frame = snapshot_svg_timeline_frame(
             game_state,
             width=renderer.width,
             height=renderer.height,
             time_ms=elapsed_ms,
             watermark=animator.watermark,
+            previous=frame,
         )
+        yield frame
 
 
 def _iter_svg_timeline(

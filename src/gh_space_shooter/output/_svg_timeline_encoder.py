@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby
 import math
+from operator import sub
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -171,12 +172,11 @@ def _tl_collect_timeline(frames: list[SvgTimelineFrame]) -> _Timeline:
             continue
         previous_enemies = frame.enemies
         current = {(enemy.x, enemy.y): enemy.health for enemy in frame.enemies}
-        for cell in healths.keys() | current.keys():
-            health = current.get(cell, 0)
-            if health != healths.get(cell, 0):
-                timeline.enemies.setdefault(cell, [] if index == 0 else [(0, 0)]).append(
-                    (index, health)
-                )
+        changed = {cell for cell, _ in current.items() ^ healths.items()}
+        for cell in changed:
+            timeline.enemies.setdefault(cell, [] if index == 0 else [(0, 0)]).append(
+                (index, current.get(cell, 0))
+            )
         healths = current
 
     timeline.flights = list(flights.values())
@@ -201,32 +201,36 @@ def _tl_star_elements(
     frames: list[SvgTimelineFrame], context: RenderContext, frame_duration: int
 ) -> list[str]:
     templates = frames[0].star_templates
-    if any(len(frame.stars) != len(templates) for frame in frames):
+    if any(not len(frame.star_xs) == len(frame.star_ys) == len(templates) for frame in frames):
         raise ValueError("SVG star position count changed between frames")
 
-    step = context.cell_size + context.cell_spacing
     elements: list[str] = []
-    for template, track in zip(templates, zip(*(frame.stars for frame in frames))):
+    columns = zip(*(frame.star_xs for frame in frames))
+    rows = zip(*(frame.star_ys for frame in frames))
+    for template, xs, ys in zip(templates, columns, rows):
         level = max(0, min(255, int(255 * template.brightness)))
-        points = [(context.padding + x * step, context.padding + y * step) for x, y in track]
         shape = (
             f'd="M0 {_FLOOR_SHIFT}h{template.size}v{template.size}h-{template.size}z" '
             f'fill="{_tl_hex((level, level, level))}"'
         )
-        if len(set(points)) == 1:
-            x, y = points[0]
-            position = f"{math.floor(x)} {_tl_num(round(y, 2))}"
+        if xs.count(xs[0]) == len(xs) and ys.count(ys[0]) == len(ys):
+            position = _tl_star_position(xs[0], ys[0], context)
             elements.append(f'<path {shape} transform="translate({position})"/>')
             continue
-        motion = _tl_star_cycle(points, context, frame_duration) or _tl_star_samples(
-            points, frame_duration
+        motion = _tl_star_cycle(xs, ys, context, frame_duration) or _tl_star_samples(
+            xs, ys, context, frame_duration
         )
         elements.append(f"<path {shape}>{motion}</path>")
     return elements
 
 
+def _tl_star_position(x: float, y: float, context: RenderContext) -> str:
+    left, top = context.get_cell_position(x, y)
+    return f"{math.floor(left)} {_tl_num(round(top, 2))}"
+
+
 def _tl_star_cycle(
-    points: list[tuple[float, float]], context: RenderContext, frame_duration: int
+    xs: Sequence[float], ys: Sequence[float], context: RenderContext, frame_duration: int
 ) -> str:
     """Describe a falling star as one path travelled at constant speed.
 
@@ -236,39 +240,31 @@ def _tl_star_cycle(
     """
     # The game holds its final state for a few frames. Stars drift through that
     # hold just as they drift across the loop.
-    count = len(points)
-    while count > 1 and points[count - 1] == points[count - 2]:
+    count = len(ys)
+    while count > 1 and ys[count - 1] == ys[count - 2]:
         count -= 1
-    if count < 3:
+    xs, ys = xs[:count], ys[:count]
+    moves = list(map(sub, ys[1:], ys))
+    falls = [move for move in moves if move > 0]
+    wraps = [index for index, move in enumerate(moves, 1) if move <= 0]
+    if not falls or max(falls) - min(falls) > 1e-6:
         return ""
-    step = context.cell_size + context.cell_spacing
-    wraps = [i for i in range(1, count) if points[i][1] < points[i - 1][1]]
     passes = [0, *wraps, count]
-    first, last = max(zip(passes, passes[1:]), key=lambda span: span[1] - span[0])
-    if last - first < 2:
+    if any(xs[a:b].count(xs[a]) != b - a for a, b in zip(passes, passes[1:])):
         return ""
-    speed = (points[last - 1][1] - points[first][1]) / (last - 1 - first)
-    if speed <= 0:
-        return ""
-    for start, end in zip(passes, passes[1:]):
-        x, y = points[start]
-        for offset in range(end - start):
-            sample_x, sample_y = points[start + offset]
-            if sample_x != x or abs(y + offset * speed - sample_y) > 0.01:
-                return ""
 
-    x0, y0 = points[0]
-    top = points[wraps[0]][1] if wraps else context.padding - 2 * step
-    if len(wraps) > 1:
-        period = wraps[1] - wraps[0]
-        if any(b - a != period for a, b in zip(wraps, wraps[1:])):
-            return ""
-        if count - wraps[-1] > period:
-            return ""
-    else:
-        bottom = context.padding + (SHIP_POSITION_Y + 4) * step
-        period = math.floor((bottom - top) / speed) + 1
-    if any(points[wrap][1] != top for wrap in wraps):
+    step = context.cell_size + context.cell_spacing
+    speed = falls[0] * step
+    y0 = context.padding + ys[0] * step
+    top = context.padding + (ys[wraps[0]] if wraps else -2) * step
+    bottom = context.padding + (SHIP_POSITION_Y + 4) * step
+    period = wraps[1] - wraps[0] if len(wraps) > 1 else math.floor((bottom - top) / speed) + 1
+    if (
+        any(b - a != period for a, b in zip(wraps, wraps[1:]))
+        or any(ys[wrap] != ys[wraps[0]] for wrap in wraps)
+        or (wraps and count - wraps[-1] > period)
+        or y0 < top
+    ):
         return ""
 
     first_frames = wraps[0] if wraps else max(count, math.floor((bottom - y0) / speed) + 1)
@@ -276,38 +272,43 @@ def _tl_star_cycle(
     # takes exactly ``period`` frames and errors do not accumulate.
     end = round(top + period * speed, 1)
     pace = (end - top) / period
-    start_y = round(y0, 1)
+    start = round(y0, 1)
     # Run a hair early so that a sampled wrap frame is already back at the top.
-    first_end = round(start_y + first_frames * pace - _MOTION_LEAD, 2)
-    length = first_end - start_y + max(0, len(wraps)) * (end - top) + max(0.0, start_y - top)
+    first_end = round(start + first_frames * pace - _MOTION_LEAD, 2)
 
-    path = [f"M{math.floor(x0)} {_tl_num(start_y)}V{_tl_num(first_end)}"]
-    path.extend(
-        f"M{math.floor(points[wrap][0])} {_tl_num(top)}V{_tl_num(end)}" for wrap in wraps
-    )
-    if start_y > top:
-        path.append(f"M{math.floor(x0)} {_tl_num(top)}V{_tl_num(start_y)}")
+    columns = [math.floor(context.padding + xs[index] * step) for index in (0, *wraps)]
+    path = [f"M{columns[0]} {_tl_num(start)}V{_tl_num(first_end)}"]
+    path.extend(f"M{column} {_tl_num(top)}V{_tl_num(end)}" for column in columns[1:])
+    if start > top:
+        path.append(f"M{columns[0]} {_tl_num(top)}V{_tl_num(start)}")
+    length = first_end - start + len(wraps) * (end - top) + start - top
     return (
         f'<animateMotion path="{"".join(path)}" '
         f'dur="{_tl_seconds(length / pace, frame_duration)}" repeatCount="indefinite"/>'
     )
 
 
-def _tl_star_samples(points: list[tuple[float, float]], frame_duration: int) -> str:
+def _tl_star_samples(
+    xs: Sequence[float], ys: Sequence[float], context: RenderContext, frame_duration: int
+) -> str:
     """Fallback for stars that do not fall in a regular cycle."""
-    count = len(points)
+    count = len(ys)
     times: list[float] = []
     values: list[str] = []
 
-    def add(time: float, point: tuple[float, float]) -> None:
+    def add(time: float, sample: int) -> None:
         times.append(time)
-        values.append(f"{math.floor(point[0])} {_tl_num(round(point[1], 2))}")
+        values.append(_tl_star_position(xs[sample], ys[sample], context))
 
-    jumps = [i for i in range(1, count) if points[i][1] < points[i - 1][1]]
+    jumps = [
+        index
+        for index in range(1, count)
+        if ys[index] < ys[index - 1] or xs[index] != xs[index - 1]
+    ]
     for start, end in zip([0, *jumps], [*jumps, count]):
-        for index in _tl_linear_breakpoints([y for _, y in points[start:end]]):
-            add(start + index, points[start + index])
-        add(end, points[end - 1])
+        for index in _tl_linear_breakpoints(ys[start:end]):
+            add(start + index, start + index)
+        add(end, end - 1)
     return (
         '<animateTransform attributeName="transform" type="translate" '
         f'values="{";".join(values)}" keyTimes="{_tl_linear_key_times(times, count)}" '

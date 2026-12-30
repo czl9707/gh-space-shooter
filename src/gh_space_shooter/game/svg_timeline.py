@@ -1,15 +1,16 @@
 """Timeline frame payloads for object-based SVG animation encoding."""
 
 from dataclasses import dataclass
+from operator import attrgetter, itemgetter
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from .game_state import GameState
 
 
-class StarFrameState(NamedTuple):
-    x: float
-    y: float
+_star_x = itemgetter("x")
+_star_y = itemgetter("y")
+_enemy_health = attrgetter("health")
 
 
 class StarTemplateState(NamedTuple):
@@ -49,11 +50,14 @@ class SvgTimelineFrame:
     time_ms: int
     watermark: bool
     ship_x: float
-    stars: tuple[StarFrameState, ...]
     enemies: tuple[EnemyFrameState, ...]
     bullets: tuple[BulletFrameState, ...]
     explosions: tuple[ExplosionFrameState, ...]
     star_templates: tuple[StarTemplateState, ...] = ()
+    # One entry per star, in the order of ``star_templates``. Flat tuples keep a
+    # long animation from allocating one object per star and frame.
+    star_xs: tuple[float, ...] = ()
+    star_ys: tuple[float, ...] = ()
 
 
 def snapshot_svg_timeline_frame(
@@ -63,29 +67,25 @@ def snapshot_svg_timeline_frame(
     height: int,
     time_ms: int,
     watermark: bool,
+    previous: SvgTimelineFrame | None = None,
 ) -> SvgTimelineFrame:
-    """Build an immutable timeline snapshot from the current game state."""
+    """Build an immutable timeline snapshot from the current game state.
+
+    Enemies only change when they are hit, so their tuple is shared with the
+    ``previous`` snapshot whenever possible.
+    """
     return SvgTimelineFrame(
         width=width,
         height=height,
         time_ms=time_ms,
         watermark=watermark,
         ship_x=game_state.ship.x,
-        stars=_star_states(game_state),
-        enemies=_enemy_states(game_state),
+        enemies=_enemy_states(game_state, previous),
         bullets=_bullet_states(game_state),
         explosions=_explosion_states(game_state),
         star_templates=_star_template_states(game_state) if time_ms == 0 else (),
-    )
-
-
-def _star_states(game_state: "GameState") -> tuple[StarFrameState, ...]:
-    return tuple(
-        StarFrameState(
-            x=star["x"],
-            y=star["y"],
-        )
-        for star in game_state.starfield.stars
+        star_xs=tuple(map(_star_x, game_state.starfield.stars)),
+        star_ys=tuple(map(_star_y, game_state.starfield.stars)),
     )
 
 
@@ -99,7 +99,15 @@ def _star_template_states(game_state: "GameState") -> tuple[StarTemplateState, .
     )
 
 
-def _enemy_states(game_state: "GameState") -> tuple[EnemyFrameState, ...]:
+def _enemy_states(
+    game_state: "GameState", previous: SvgTimelineFrame | None
+) -> tuple[EnemyFrameState, ...]:
+    # Enemies never move and only lose health or disappear, so equal healths
+    # mean an identical tuple.
+    if previous is not None and list(map(_enemy_health, game_state.enemies)) == list(
+        map(_enemy_health, previous.enemies)
+    ):
+        return previous.enemies
     return tuple(
         EnemyFrameState(
             id=enemy.enemy_id,

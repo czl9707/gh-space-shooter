@@ -10,7 +10,6 @@ from gh_space_shooter.game.render_context import RenderContext
 from gh_space_shooter.game.svg_timeline import (
     BulletFrameState,
     EnemyFrameState,
-    StarFrameState,
     StarTemplateState,
     SvgTimelineFrame,
 )
@@ -200,10 +199,11 @@ def test_explosions_match_every_frame(game):
 
 def test_stars_match_until_the_final_hold(game):
     moving = len(game.frames)
-    while moving > 1 and game.frames[moving - 1].stars == game.frames[moving - 2].stars:
+    while moving > 1 and game.frames[moving - 1].star_ys == game.frames[moving - 2].star_ys:
         moving -= 1
     for index in range(0, moving, 3):
-        for path, (x, y) in zip(game.stars, game.frames[index].stars, strict=True):
+        frame = game.frames[index]
+        for path, x, y in zip(game.stars, frame.star_xs, frame.star_ys, strict=True):
             position = motion_at(path, game.time(index), game.loop)
             if position is None:
                 position = tuple(numbers(path.get("transform")))
@@ -229,7 +229,6 @@ def _frame(index, **changes):
         time_ms=index * 25,
         watermark=False,
         ship_x=0.0,
-        stars=(),
         enemies=(),
         bullets=(),
         explosions=(),
@@ -242,7 +241,8 @@ def test_irregular_star_falls_back_to_sampled_track():
     frames = [
         _frame(
             i,
-            stars=(StarFrameState(3.0 + (i > 3), y),),
+            star_xs=(3.0 + (i > 3),),
+            star_ys=(y,),
             star_templates=(StarTemplateState(1, 0.5),) if i == 0 else (),
         )
         for i, y in enumerate(ys)
@@ -251,7 +251,7 @@ def test_irregular_star_falls_back_to_sampled_track():
     for index, frame in enumerate(frames):
         text = value_at(decoded.stars[0], "transform", decoded.time(index), decoded.loop, "translate")
         x, y = numbers(text)
-        assert (x, y) == pytest.approx((_px(frame.stars[0][0]), _px(frame.stars[0][1])), abs=0.2)
+        assert (x, y) == pytest.approx((_px(frame.star_xs[0]), _px(frame.star_ys[0])), abs=0.2)
 
 
 def test_paused_bullet_keeps_its_position():
@@ -273,7 +273,7 @@ def test_enemy_hit_on_last_frame():
 
 def test_star_count_must_not_change():
     frames = [
-        _frame(0, stars=(StarFrameState(1, 1),), star_templates=(StarTemplateState(1, 1.0),)),
+        _frame(0, star_xs=(1,), star_ys=(1,), star_templates=(StarTemplateState(1, 1.0),)),
         _frame(1),
     ]
     with pytest.raises(ValueError, match="star position count"):

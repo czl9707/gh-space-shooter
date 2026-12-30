@@ -99,7 +99,6 @@ def test_timeline_svg_linear_bullet_track_compresses_size() -> None:
                 time_ms=time_ms,
                 watermark=False,
                 ship_x=0.0,
-                stars=(),
                 enemies=(),
                 bullets=bullets,
                 explosions=(),
@@ -137,6 +136,5 @@ def test_svg_frame_stream_yields_timeline_snapshots(empty_contribution_data) -> 
 
     assert len(frames) == 2
     assert isinstance(frames[0], SvgTimelineFrame)
-    assert len(frames[0].star_templates) == len(frames[0].stars)
+    assert len(frames[0].star_templates) == len(frames[0].star_xs) == len(frames[0].star_ys)
     assert frames[1].star_templates == ()
-    assert not hasattr(frames[0].stars[0], "brightness")
