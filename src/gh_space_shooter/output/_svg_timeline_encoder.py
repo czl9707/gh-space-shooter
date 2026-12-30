@@ -1031,11 +1031,12 @@ def _tl_watermark_element(width: int, height: int) -> str:
     font = ImageFont.load_default()
     left, top, right, bottom = font.getbbox(WATERMARK_TEXT)
     x = width - (right - left) - 5 + left
-    y = height - (bottom - top) - 5 + top
+    # Pillow places the top of the line there; the baseline lies one ascent below.
+    y = height - (bottom - top) - 5 + font.getmetrics()[0]
     # Pinning the length keeps wider fallback fonts inside the canvas.
     return (
         f'<text x="{_tl_num(x)}" y="{_tl_num(y)}" textLength="{_tl_num(right - left)}" '
-        f'lengthAdjust="spacingAndGlyphs" dominant-baseline="text-before-edge" '
+        f'lengthAdjust="spacingAndGlyphs" '
         f'font-family="Aileron, sans-serif" font-size="10px" fill="#646464" '
         f'fill-opacity="{_tl_num(128 / 255)}">{WATERMARK_TEXT}</text>'
     )
