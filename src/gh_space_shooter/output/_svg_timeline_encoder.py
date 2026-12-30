@@ -124,7 +124,13 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
         "</rect>"
     ]
     # Fragments referred to from inside attribute values; unused ones are dropped.
-    entities = {"m": f"{_CLOCK}+", "w": "M0-99v-", "z": _tl_enemy_outline(context), "o1": "h1v1h-1z", "o2": "h2v2h-2z"}
+    entities = {
+        "n": f";{_CLOCK}+",
+        "m": f"{_CLOCK}+",
+        "w": "M0-99v-",
+        "p": "v-.5V",
+        "z": _tl_enemy_outline(context),
+    }
     body.extend(_tl_star_elements(frames, context, frame_duration, entities))
     body.extend(_tl_enemy_elements(timeline.enemies, context, count, frame_duration))
     body.extend(_tl_explosion_elements(timeline.blasts, context, count, frame_duration))
@@ -198,9 +204,10 @@ def _tl_seconds(frame_count: float, frame_duration: int) -> str:
 
 
 def _tl_begin_list(starts: Iterable[int], frame_duration: int) -> str:
-    return ";".join(
+    text = ";".join(
         f"&m;{_tl_seconds(start, frame_duration)}" if start else _CLOCK for start in starts
     )
+    return text.replace(";&m;", "&n;")
 
 
 # Stars
@@ -516,9 +523,11 @@ def _tl_explosion_elements(
     ]
     if not moving and not exact:
         return []
+    # Destroying an enemy adds a short hit burst and then a long one on top of
+    # it. Long bursts are the ones worth a moving slot.
     return [
         f'<g transform="translate({_tl_num(_TIE_SHIFT)} {_tl_num(_TIE_SHIFT)})" '
-        f'stroke-linecap="square">{"".join(moving + exact)}</g>'
+        f'stroke-linecap="square">{"".join(exact + moving)}</g>'
     ]
 
 
@@ -590,23 +599,32 @@ def _tl_exact_blasts(
 
 
 def _tl_snapped_offset(center: float, offset: float, phases: Sequence[float]) -> int:
-    """Whole-unit offset that lands on the right pixel in the most phases."""
+    """Whole-unit offset that lands on the right pixel in every phase if possible.
+
+    Several offsets usually qualify. The roundest one keeps the differences
+    between particles round as well, which compresses better.
+    """
+    shift = center + _TIE_SHIFT
     exact = offset * _EXPLOSION_UNITS
-    nearest = round(exact)
-    other = nearest + (1 if exact > nearest else -1)
-    targets = [math.floor(center + offset * phase) for phase in phases]
-    best, best_hits = nearest, -1
-    for candidate in (nearest, other):
-        step = candidate / _EXPLOSION_UNITS
-        hits = sum(
-            math.floor(center + _TIE_SHIFT + step * phase) == target
-            for phase, target in zip(phases, targets)
-        )
-        if hits == len(phases):
-            return candidate
-        if hits > best_hits:
-            best, best_hits = candidate, hits
-    return best
+    targets = [
+        (phase / _EXPLOSION_UNITS, math.floor(center + offset * phase) - shift)
+        for phase in phases
+        if phase > 0
+    ]
+    low = max((target / scale for scale, target in targets), default=exact)
+    high = min(((target + 1) / scale for scale, target in targets), default=exact + 1)
+    for multiple in (8, 4, 2, 1):
+        for candidate in (round(exact / multiple) * multiple, math.ceil(low / multiple) * multiple):
+            if low <= candidate < high:
+                return candidate
+
+    def misses(candidate: int) -> int:
+        return sum(not target <= candidate * scale < target + 1 for scale, target in targets)
+
+    return min(
+        (math.floor(exact), math.ceil(exact)),
+        key=lambda candidate: (misses(candidate), abs(candidate - exact)),
+    )
 
 
 def _tl_moving_blasts(
@@ -781,16 +799,24 @@ def _tl_flight_path(
                 path.append(f"V{_tl_num(height)}")
                 travelled += abs(height - position)
                 position = height
-            # A paused bullet takes half a step and returns within the frame.
-            path.append("v.5v-.5")
-            travelled += 1
+            following = heights[index + 2] if index + 2 <= last else None
+            if height < following if following is not None else index < last and not held:
+                # Falling back half a step costs a whole frame of travel by the
+                # time the bullet moves on.
+                path.append("v-.5")
+                position = height - 0.5
+                travelled += 0.5
+            else:
+                # Pauses that last longer return within each frame.
+                path.append("v.5v-.5")
+                travelled += 1
         if not held:
             rest = distance_to(start + len(heights))
             path.append(f"V{_tl_num(round(position + rest, 3))}")
             travelled += rest
     # The full length sets the pace, so close the path exactly.
     wait(round(length - travelled, 3))
-    return "".join(path)
+    return "".join(path).replace("v-.5V", "&p;")
 
 
 # Ship
