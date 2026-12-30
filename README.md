@@ -137,8 +137,9 @@ This creates an animated GIF showing:
 - Your contribution stats displayed in the console
 
 SVG output uses animated vector elements and is designed to be smaller and faster
-to encode than lossless raster animations. It may differ slightly at the pixel
-level from GIF or lossless WebP rendering.
+to encode than lossless raster animations. It may differ from GIF or lossless
+WebP rendering by a few pixels per frame. When the animation repeats, the stars
+keep drifting instead of jumping back to where they started.
 
 ### Advanced Options
 
