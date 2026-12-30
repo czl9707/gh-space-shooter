@@ -48,11 +48,15 @@ from ._svg_tracks import (
 # covered. Moving fractional geometry back by just under half a pixel makes
 # both pick the same pixels.
 _FLOOR_SHIFT = -0.49
+# Row at which stars reappear after leaving the canvas.
+_STAR_TOP = -2
 # Breaks ties for geometry whose edges land exactly on a pixel centre.
 _TIE_SHIFT = 0.01
-# Constant-speed paths run this many pixels early, so that a frame sampled at
+# Constant-speed paths run this many frames early, so that a frame sampled at
 # its exact start is already past any jump due on that frame.
-_MOTION_LEAD = 0.03
+_FRAME_LEAD = 0.004
+# The same in pixels, for stars.
+_STAR_LEAD = 0.03
 # Explosion shapes are written this many times larger than drawn, which gives
 # sub-pixel precision without decimal points.
 _EXPLOSION_UNITS = 10
@@ -106,7 +110,6 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
     timeline = _tl_collect_timeline(frames)
     count = len(frames)
 
-    defs: list[str] = []
     body: list[str] = [
         f'<rect width="{width}" height="{height}" fill="{_tl_hex(context.background_color)}">'
         f'<animate id="m" attributeName="x" begin="0;m.end" dur="{_tl_seconds(count, frame_duration)}"/>'
@@ -115,15 +118,12 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
     body.extend(_tl_star_elements(frames, context, frame_duration))
     body.extend(_tl_enemy_elements(timeline.enemies, context, count, frame_duration))
     body.extend(_tl_explosion_elements(timeline.blasts, context, count, frame_duration))
-    if timeline.flights:
-        defs.append(f'<g id="b">{_tl_bullet_symbol(context)}</g>')
-        body.extend(_tl_bullet_elements(timeline.flights, context, count, frame_duration))
+    body.extend(_tl_bullet_elements(timeline.flights, context, count, frame_duration))
     body.append(_tl_ship_element(timeline.ship_xs, context, frame_duration))
 
     markup = "".join(
         [
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">',
-            f"<defs>{''.join(defs)}</defs>" if defs else "",
             '<g shape-rendering="crispEdges">',
             *body,
             "</g>",
@@ -210,7 +210,7 @@ def _tl_star_elements(
     for template, xs, ys in zip(templates, columns, rows):
         level = max(0, min(255, int(255 * template.brightness)))
         shape = (
-            f'd="M0 {_FLOOR_SHIFT}h{template.size}v{template.size}h-{template.size}z" '
+            f'd="M0 0h{template.size}v{template.size}h-{template.size}z" '
             f'fill="{_tl_hex((level, level, level))}"'
         )
         if xs.count(xs[0]) == len(xs) and ys.count(ys[0]) == len(ys):
@@ -221,12 +221,17 @@ def _tl_star_elements(
             xs, ys, context, frame_duration
         )
         elements.append(f"<path {shape}>{motion}</path>")
-    return elements
+    if not elements:
+        return []
+    # Path coordinates start at the row where stars reappear.
+    top = _tl_num(round(context.get_cell_position(0, _STAR_TOP)[1] + _FLOOR_SHIFT, 2))
+    return [f'<g transform="translate(0 {top})">{"".join(elements)}</g>']
 
 
 def _tl_star_position(x: float, y: float, context: RenderContext) -> str:
-    left, top = context.get_cell_position(x, y)
-    return f"{math.floor(left)} {_tl_num(round(top, 2))}"
+    left, _ = context.get_cell_position(x, 0)
+    height = (y - _STAR_TOP) * (context.cell_size + context.cell_spacing)
+    return f"{math.floor(left)} {_tl_num(round(height, 2))}"
 
 
 def _tl_star_cycle(
@@ -255,33 +260,32 @@ def _tl_star_cycle(
 
     step = context.cell_size + context.cell_spacing
     speed = falls[0] * step
-    y0 = context.padding + ys[0] * step
-    top = context.padding + (ys[wraps[0]] if wraps else -2) * step
-    bottom = context.padding + (SHIP_POSITION_Y + 4) * step
-    period = wraps[1] - wraps[0] if len(wraps) > 1 else math.floor((bottom - top) / speed) + 1
+    y0 = (ys[0] - _STAR_TOP) * step
+    bottom = (SHIP_POSITION_Y + 4 - _STAR_TOP) * step
+    period = wraps[1] - wraps[0] if len(wraps) > 1 else math.floor(bottom / speed) + 1
     if (
         any(b - a != period for a, b in zip(wraps, wraps[1:]))
-        or any(ys[wrap] != ys[wraps[0]] for wrap in wraps)
+        or any(ys[wrap] != _STAR_TOP for wrap in wraps)
         or (wraps and count - wraps[-1] > period)
-        or y0 < top
+        or y0 < 0
     ):
         return ""
 
     first_frames = wraps[0] if wraps else max(count, math.floor((bottom - y0) / speed) + 1)
     # Derive the speed from the rounded pass length so that every full pass
     # takes exactly ``period`` frames and errors do not accumulate.
-    end = round(top + period * speed, 1)
-    pace = (end - top) / period
+    end = round(period * speed, 1)
+    pace = end / period
     start = round(y0, 1)
-    # Run a hair early so that a sampled wrap frame is already back at the top.
-    first_end = round(start + first_frames * pace - _MOTION_LEAD, 2)
+    # End a hair early so that a sampled wrap frame is already back at the top.
+    first_end = round(start + first_frames * pace - _STAR_LEAD, 2)
 
     columns = [math.floor(context.padding + xs[index] * step) for index in (0, *wraps)]
     path = [f"M{columns[0]} {_tl_num(start)}V{_tl_num(first_end)}"]
-    path.extend(f"M{column} {_tl_num(top)}V{_tl_num(end)}" for column in columns[1:])
-    if start > top:
-        path.append(f"M{columns[0]} {_tl_num(top)}V{_tl_num(start)}")
-    length = first_end - start + len(wraps) * (end - top) + start - top
+    path.extend(f"M{column} 0V{_tl_num(end)}" for column in columns[1:])
+    if start > 0:
+        path.append(f"M{columns[0]} 0V{_tl_num(start)}")
+    length = first_end + len(wraps) * end
     return (
         f'<animateMotion path="{"".join(path)}" '
         f'dur="{_tl_seconds(length / pace, frame_duration)}" repeatCount="indefinite"/>'
@@ -613,15 +617,19 @@ def _tl_bullet_elements(
     """Fly bullets along constant-speed paths in which distance stands for time.
 
     Waiting between two shots is travel outside the canvas, so a slot needs no
-    key times and only one animation however many bullets it carries.
+    key times and only one animation however many bullets it carries. The group
+    is scaled so that one unit is the distance covered in one frame, which
+    makes nearly every coordinate a small integer.
     """
     step = context.cell_size + context.cell_spacing
+    if not flights:
+        return []
     speed = max(
-        (abs(b - a) * step for flight in flights for a, b in zip(flight.ys, flight.ys[1:])),
-        default=float(step),
+        (a - b for flight in flights for a, b in zip(flight.ys, flight.ys[1:])), default=0.0
     )
     if speed <= 0:
-        speed = float(step)
+        speed = 1.0
+    origin = max(flight.ys[0] for flight in flights)
 
     elements: list[str] = []
     for slot in _tl_pack_intervals(
@@ -630,66 +638,69 @@ def _tl_bullet_elements(
         starts = [0, *(flight.start for flight in slot[_SHOTS_PER_PATH::_SHOTS_PER_PATH])]
         motions: list[str] = []
         for index, (start, end) in enumerate(zip(starts, [*starts[1:], frame_count])):
-            shots = slot[index * _SHOTS_PER_PATH : (index + 1) * _SHOTS_PER_PATH]
-            path = _tl_flight_path(shots, start, end, speed, context, frame_count)
+            shots = [
+                (
+                    flight.start - start,
+                    _tl_num(context.get_cell_position(flight.x, 0)[0] + context.cell_size // 2),
+                    [round((origin - y) / speed, 3) for y in flight.ys],
+                )
+                for flight in slot[index * _SHOTS_PER_PATH : (index + 1) * _SHOTS_PER_PATH]
+            ]
+            path = _tl_flight_path(shots, end - start, end == frame_count)
             motions.append(
                 f'<animateMotion path="{path}" begin="{_tl_begin_list([start], frame_duration)}" '
                 f'dur="{_tl_seconds(end - start, frame_duration)}"/>'
             )
         elements.append(f'<use href="#b">{"".join(motions)}</use>')
-    return elements
+
+    top = context.get_cell_position(0, origin)[1] + context.cell_size // 2
+    scale = round(speed * step, 5)
+    return [
+        f'<g transform="matrix(1 0 0 -{_tl_num(scale)} 0 {_tl_num(round(top, 4))})">'
+        f'<defs><g id="b" transform="scale(1 -{_tl_num(1 / scale)})">{_tl_bullet_symbol(context)}'
+        f'</g></defs>{"".join(elements)}</g>'
+    ]
 
 
 def _tl_flight_path(
-    shots: list[_Flight],
-    start: int,
-    end: int,
-    speed: float,
-    context: RenderContext,
-    frame_count: int,
+    shots: list[tuple[int, str, list[float]]], length: int, at_loop_end: bool
 ) -> str:
-    """Path covering frames ``start`` to ``end`` at ``speed`` pixels per frame."""
-    # A paused bullet takes half a step and returns, ending the frame in place.
-    pause = f"v-{_tl_num(round(speed / 2, 3))}v{_tl_num(round(speed / 2, 3))}"
+    """Path lasting ``length`` frames; shots are (start frame, column, heights)."""
     path: list[str] = []
     travelled = 0.0
 
-    def distance_to(frame: int) -> float:
-        # Rounding down keeps every jump on time; the next one absorbs the rest.
-        return math.floor(((frame - start) * speed - _MOTION_LEAD - travelled) * 10) / 10
+    def distance_to(frame: float) -> float:
+        # Stay a little early so that jumps never happen a frame late.
+        return round(max(0.0, frame - _FRAME_LEAD - travelled), 3)
 
-    def wait_until(frame: int) -> None:
+    def wait(distance: float) -> None:
         nonlocal travelled
-        gap = distance_to(frame)
-        if gap > 0:
-            path.append(f"M0-99h-{_tl_num(gap)}")
-            travelled += gap
+        if distance > 0:
+            path.append(f"M0-99v-{_tl_num(distance)}")
+            travelled += distance
 
-    for shot in shots:
-        wait_until(shot.start)
-        left, _ = context.get_cell_position(shot.x, 0)
-        ys = [
-            round(context.get_cell_position(0, y)[1] + context.cell_size // 2, 1) for y in shot.ys
-        ]
-        path.append(f"M{_tl_num(left + context.cell_size // 2)} {_tl_num(ys[0])}")
-        position = ys[0]
-        last = len(ys) - 1
-        held = shot.start + len(ys) >= frame_count
-        for index, y in enumerate(ys):
-            if index < last and ys[index + 1] != y or index == last and not held:
+    for start, column, heights in shots:
+        wait(distance_to(start))
+        path.append(f"M{column} {_tl_num(heights[0])}")
+        position = heights[0]
+        last = len(heights) - 1
+        held = at_loop_end and start + len(heights) >= length
+        for index, height in enumerate(heights):
+            if index < last and heights[index + 1] != height or index == last and not held:
                 continue
-            if position != y:
-                path.append(f"V{_tl_num(y)}")
-                travelled += abs(position - y)
-                position = y
-            path.append(pause)
-            travelled += speed
+            if position != height:
+                path.append(f"V{_tl_num(height)}")
+                travelled += abs(height - position)
+                position = height
+            # A paused bullet takes half a step and returns within the frame.
+            path.append("v.5v-.5")
+            travelled += 1
         if not held:
-            rest = distance_to(shot.start + len(ys))
-            path.append(f"V{_tl_num(round(position - rest, 1))}")
+            rest = distance_to(start + len(heights))
+            path.append(f"V{_tl_num(round(position + rest, 3))}")
             travelled += rest
     # The full length sets the pace, so close the path exactly.
-    path.append(f"M0-99h-{_tl_num(round((end - start) * speed - travelled, 3))}")
+    wait(round(length - travelled, 3))
     return "".join(path)
 
 

@@ -64,13 +64,20 @@ class Decoded:
         self.root = parse(SvgOutputProvider().encode(iter(frames), duration))
         self.loop = len(frames) * duration / 1000
         scene = self.root.find(f"{SVG}g")
-        self.stars = [
-            path
-            for path in scene.findall(f"{SVG}path")
-            if path.get("d", "").startswith("M0 -0.49") or path.find(f"{SVG}animateMotion") is not None
-        ]
-        self.bullets = scene.findall(f"{SVG}use")
         groups = scene.findall(f"{SVG}g")
+        # Stars come first: pixel-sized squares relative to the top row.
+        self.star_top = 0.0
+        self.stars = []
+        if frames[0].star_templates:
+            star_group = groups.pop(0)
+            self.star_top = numbers(star_group.get("transform"))[1] + 0.49
+            self.stars = star_group.findall(f"{SVG}path")
+        # Bullets fly in a group whose unit is the distance per frame, upwards.
+        self.bullets, self.bullet_matrix = [], None
+        for group in [group for group in groups if group.find(f"{SVG}use") is not None]:
+            groups.remove(group)
+            self.bullets = group.findall(f"{SVG}use")
+            self.bullet_matrix = numbers(group.get("transform"))
         self.ship = groups[-1]
         self.explosions = [
             path for g in groups if g.get("stroke-linecap") for path in g.findall(f"{SVG}path")
@@ -104,7 +111,8 @@ class Decoded:
 
     def bullets_at(self, index):
         points = (motion_at(use, self.time(index), self.loop) for use in self.bullets)
-        return sorted(point for point in points if point and point[1] > -98)
+        _, _, _, scale, _, top = self.bullet_matrix or [0.0] * 6
+        return sorted((x, top + y * scale) for x, y in filter(None, points) if y > -98)
 
     def explosions_at(self, index):
         """Active explosions as (centre or None, colour, width, dots)."""
@@ -159,7 +167,7 @@ def test_bullets_match_every_frame(game):
         assert len(actual) == len(expected), index
         for (ax, ay), (ex, ey) in zip(actual, expected):
             assert ax == ex
-            assert ay == pytest.approx(ey, abs=0.25), index
+            assert ay == pytest.approx(ey, abs=0.1), index
 
 
 def test_ship_matches_every_frame(game):
@@ -208,7 +216,7 @@ def test_stars_match_until_the_final_hold(game):
             if position is None:
                 position = tuple(numbers(path.get("transform")))
             assert position[0] == math.floor(_px(x))
-            assert position[1] == pytest.approx(_px(y), abs=0.2), index
+            assert game.star_top + position[1] == pytest.approx(_px(y), abs=0.2), index
 
 
 def test_star_cycles_close_without_a_jump(game):
@@ -251,7 +259,7 @@ def test_irregular_star_falls_back_to_sampled_track():
     for index, frame in enumerate(frames):
         text = value_at(decoded.stars[0], "transform", decoded.time(index), decoded.loop, "translate")
         x, y = numbers(text)
-        assert (x, y) == pytest.approx((_px(frame.star_xs[0]), _px(frame.star_ys[0])), abs=0.2)
+        assert (x, decoded.star_top + y) == pytest.approx((_px(frame.star_xs[0]), _px(frame.star_ys[0])), abs=0.2)
 
 
 def test_paused_bullet_keeps_its_position():
