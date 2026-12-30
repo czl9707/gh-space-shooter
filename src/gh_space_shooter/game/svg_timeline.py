@@ -109,16 +109,17 @@ def _enemy_states(
     enemies = game_state.enemies
     if list(map(_enemy_health, enemies)) == list(map(_enemy_health, known)):
         return known
-    states: list[EnemyFrameState] = []
-    remaining = iter(known)
-    for enemy in enemies:
-        state = next((state for state in remaining if state.id == enemy.enemy_id), None)
-        if state is None or state.health != enemy.health:
-            state = EnemyFrameState(
-                id=enemy.enemy_id, x=enemy.x, y=enemy.y, health=enemy.health
-            )
-        states.append(state)
-    return tuple(states)
+    if len(enemies) > len(known):
+        return tuple(
+            EnemyFrameState(id=enemy.enemy_id, x=enemy.x, y=enemy.y, health=enemy.health)
+            for enemy in enemies
+        )
+    healths = {enemy.enemy_id: enemy.health for enemy in enemies}
+    return tuple(
+        state if state.health == healths[state.id] else state._replace(health=healths[state.id])
+        for state in known
+        if state.id in healths
+    )
 
 
 def _bullet_states(game_state: "GameState") -> tuple[BulletFrameState, ...]:
