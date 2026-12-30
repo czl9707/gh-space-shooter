@@ -66,6 +66,12 @@ _EXPLOSION_UNITS = 4
 _ENEMY_WAVE_SIZE = 16
 _SHOTS_PER_PATH = 16
 
+# Reduces the vertical travel that stands for waiting to a fraction of a pixel.
+_SHIP_WAIT_SHRINK = 100000
+
+# Passes of one star from which naming their common text pays off.
+_MIN_SHARED_PASSES = 6
+
 _CLOCK = "m.begin"
 _HIDDEN_PATH = "M0 0"
 # Chromium ignores animations of ``fill`` to ``none``.
@@ -115,7 +121,9 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
         f'<animate id="m" attributeName="x" begin="0;m.end" dur="{_tl_seconds(count, frame_duration)}"/>'
         "</rect>"
     ]
-    body.extend(_tl_star_elements(frames, context, frame_duration))
+    # Fragments referred to from inside attribute values; unused ones are dropped.
+    entities = {"m": f"{_CLOCK}+", "w": "M0-99v-", "z": _tl_enemy_outline(context)}
+    body.extend(_tl_star_elements(frames, context, frame_duration, entities))
     body.extend(_tl_enemy_elements(timeline.enemies, context, count, frame_duration))
     body.extend(_tl_explosion_elements(timeline.blasts, context, count, frame_duration))
     body.extend(_tl_bullet_elements(timeline.flights, context, count, frame_duration))
@@ -131,7 +139,6 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
             "</svg>",
         ]
     )
-    entities = {"m": f"{_CLOCK}+", "z": _tl_enemy_outline(context)}
     return _tl_entity_minify(markup, entities).encode("utf-8")
 
 
@@ -185,7 +192,7 @@ def _tl_collect_timeline(frames: list[SvgTimelineFrame]) -> _Timeline:
 
 
 def _tl_seconds(frame_count: float, frame_duration: int) -> str:
-    return _tl_num(round(frame_count * frame_duration / 1000, 6))
+    return _tl_num(round(frame_count * frame_duration / 1000, 4))
 
 
 def _tl_begin_list(starts: Iterable[int], frame_duration: int) -> str:
@@ -198,12 +205,16 @@ def _tl_begin_list(starts: Iterable[int], frame_duration: int) -> str:
 
 
 def _tl_star_elements(
-    frames: list[SvgTimelineFrame], context: RenderContext, frame_duration: int
+    frames: list[SvgTimelineFrame],
+    context: RenderContext,
+    frame_duration: int,
+    entities: dict[str, str],
 ) -> list[str]:
     templates = frames[0].star_templates
     if any(not len(frame.star_xs) == len(frame.star_ys) == len(templates) for frame in frames):
         raise ValueError("SVG star position count changed between frames")
 
+    shared: dict[str, str] = {}
     elements: list[str] = []
     columns = zip(*(frame.star_xs for frame in frames))
     rows = zip(*(frame.star_ys for frame in frames))
@@ -217,12 +228,13 @@ def _tl_star_elements(
             position = _tl_star_position(xs[0], ys[0], context)
             elements.append(f'<path {shape} transform="translate({position})"/>')
             continue
-        motion = _tl_star_cycle(xs, ys, context, frame_duration) or _tl_star_samples(
+        motion = _tl_star_cycle(xs, ys, context, frame_duration, shared) or _tl_star_samples(
             xs, ys, context, frame_duration
         )
         elements.append(f"<path {shape}>{motion}</path>")
     if not elements:
         return []
+    entities.update((reference[1:-1], text) for text, reference in shared.items())
     # Path coordinates start at the row where stars reappear.
     top = _tl_num(round(context.get_cell_position(0, _STAR_TOP)[1] + _FLOOR_SHIFT, 2))
     return [f'<g transform="translate(0 {top})">{"".join(elements)}</g>']
@@ -235,13 +247,18 @@ def _tl_star_position(x: float, y: float, context: RenderContext) -> str:
 
 
 def _tl_star_cycle(
-    xs: Sequence[float], ys: Sequence[float], context: RenderContext, frame_duration: int
+    xs: Sequence[float],
+    ys: Sequence[float],
+    context: RenderContext,
+    frame_duration: int,
+    shared: dict[str, str],
 ) -> str:
     """Describe a falling star as one path travelled at constant speed.
 
     Each pass is a vertical line; jumping back to the top costs neither length
     nor time. A final pass ends where the star started, so the cycle repeats
     without a visible seam. Returns "" when the samples are not such a motion.
+    ``shared`` maps text shared between paths to its entity reference.
     """
     # The game holds its final state for a few frames. Stars drift through that
     # hold just as they drift across the loop.
@@ -281,13 +298,18 @@ def _tl_star_cycle(
     first_end = round(start + first_frames * pace - _STAR_LEAD, 2)
 
     columns = [math.floor(context.padding + xs[index] * step) for index in (0, *wraps)]
-    path = [f"M{columns[0]} {_tl_num(start)}V{_tl_num(first_end)}"]
-    path.extend(f"M{column} 0V{_tl_num(end)}" for column in columns[1:])
+    path = f"M{columns[0]} {_tl_num(start)}V{_tl_num(first_end)}"
+    if wraps:
+        # The text between two columns is the same for every pass.
+        between = f" 0V{_tl_num(end)}M"
+        if len(wraps) >= _MIN_SHARED_PASSES:
+            between = shared.setdefault(between, f"&s{_to_compact_name(len(shared))};")
+        path += f"M{between.join(map(str, columns[1:]))} 0V{_tl_num(end)}"
     if start > 0:
-        path.append(f"M{columns[0]} 0V{_tl_num(start)}")
+        path += f"M{columns[0]} 0V{_tl_num(start)}"
     length = first_end + len(wraps) * end
     return (
-        f'<animateMotion path="{"".join(path)}" '
+        f'<animateMotion path="{path}" '
         f'dur="{_tl_seconds(length / pace, frame_duration)}" repeatCount="indefinite"/>'
     )
 
@@ -355,7 +377,7 @@ def _tl_enemy_elements(
         cleared = enemies[wave[-1]][-1][0]
         paths = "".join(
             _tl_enemy_path(cell, enemies[cell], context, cleared, frame_duration)
-            for cell in sorted(wave)
+            for cell in wave
         )
         elements.append(
             f'<g>{paths}<set attributeName="display" to="none" '
@@ -721,7 +743,7 @@ def _tl_flight_path(
     def wait(distance: float) -> None:
         nonlocal travelled
         if distance > 0:
-            path.append(f"M0-99v-{_tl_num(distance)}")
+            path.append(f"&w;{_tl_num(distance)}")
             travelled += distance
 
     for start, column, heights in shots:
@@ -754,22 +776,72 @@ def _tl_flight_path(
 
 def _tl_ship_element(xs: list[float], context: RenderContext, frame_duration: int) -> str:
     y = context.get_cell_position(0.0, SHIP_POSITION_Y)[1]
+    shapes = _tl_ship_shapes(context)
     times, positions = _tl_ship_breakpoints(xs)
-    centers = [
-        _tl_num(round(context.get_cell_position(x, 0)[0] + context.cell_size // 2, 2))
-        for x in positions
-    ]
-    animate = ""
-    if len(set(centers)) > 1:
-        animate = (
-            f'<animateTransform attributeName="transform" type="translate" additive="sum" '
-            f'values="{";".join(centers)}" keyTimes="{_tl_linear_key_times(times, times[-1])}" '
-            f'begin="{_CLOCK}" dur="{_tl_seconds(times[-1], frame_duration)}" fill="freeze"/>'
+    left = context.get_cell_position(0, 0)[0] + context.cell_size // 2
+    if len(set(positions)) == 1:
+        x = left + positions[0] * (context.cell_size + context.cell_spacing)
+        return f'<g transform="translate({_tl_num(round(x, 2))} {_tl_num(y)})">{shapes}</g>'
+
+    motion = _tl_ship_motion(times, positions, len(xs), frame_duration)
+    if motion:
+        step = context.cell_size + context.cell_spacing
+        return (
+            f'<g transform="matrix({step} 0 0 {1 / _SHIP_WAIT_SHRINK:.0e} '
+            f'{_tl_num(round(left + _FLOOR_SHIFT, 2))} {_tl_num(y)})">'
+            f'<g transform="scale({_tl_num(1 / step)} {_SHIP_WAIT_SHRINK})">'
+            f"{motion}{shapes}</g></g>"
         )
-        base = f"translate({_FLOOR_SHIFT} {_tl_num(y)})"
-    else:
-        base = f"translate({centers[0]} {_tl_num(y)})"
-    return f'<g transform="{base}">{_tl_ship_shapes(context)}{animate}</g>'
+    centers = [
+        _tl_num(round(left + x * (context.cell_size + context.cell_spacing), 2)) for x in positions
+    ]
+    return (
+        f'<g transform="translate({_FLOOR_SHIFT} {_tl_num(y)})">{shapes}'
+        f'<animateTransform attributeName="transform" type="translate" additive="sum" '
+        f'values="{";".join(centers)}" keyTimes="{_tl_linear_key_times(times, times[-1])}" '
+        f'begin="{_CLOCK}" dur="{_tl_seconds(times[-1], frame_duration)}" fill="freeze"/></g>'
+    )
+
+
+def _tl_ship_motion(
+    times: list[float], positions: list[float], frame_count: int, frame_duration: int
+) -> str:
+    """One constant-speed path for the ship, or "" if its speed varies.
+
+    Horizontal units are grid cells. While the ship waits the path runs
+    vertically, which the surrounding group shrinks to nothing.
+    """
+    moves = [
+        (t0, x0, x1, abs(x1 - x0) / (t1 - t0))
+        for t0, t1, x0, x1 in zip(times, times[1:], positions, positions[1:])
+        if x1 != x0
+    ]
+    speed = max(pace for _, _, _, pace in moves)
+    if any(speed - pace > 1e-3 * speed for _, _, _, pace in moves):
+        return ""
+    x = round(positions[0], 2)
+    path = [f"M{_tl_num(x)} 0"]
+    travelled = 0.0
+
+    def wait_until(time: float) -> None:
+        nonlocal travelled
+        wait = round(time * speed - travelled, 3)
+        if wait > 0:
+            path.append(f"v{_tl_num(wait)}")
+            travelled += wait
+
+    for start, _, target, _ in moves:
+        wait_until(start)
+        target = round(target, 2)
+        path.append(f"H{_tl_num(target)}")
+        travelled += abs(target - x)
+        x = target
+    # The full length sets the pace, so close the path exactly.
+    path.append(f"v{_tl_num(max(0.001, round(frame_count * speed - travelled, 4)))}")
+    return (
+        f'<animateMotion path="{"".join(path)}" begin="{_CLOCK}" '
+        f'dur="{_tl_seconds(frame_count, frame_duration)}"/>'
+    )
 
 
 @lru_cache(maxsize=1)

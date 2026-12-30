@@ -75,7 +75,7 @@ def value_at(
 
 
 def numbers(text: str) -> list[float]:
-    return [float(number) for number in re.findall(r"-?(?:\d+\.?\d*|\.\d+)", text)]
+    return [float(number) for number in re.findall(r"-?(?:\d+\.?\d*|\.\d+)(?:e-?\d+)?", text)]
 
 
 def motion_at(element: ET.Element, now: float, loop: float) -> tuple[float, float] | None:
@@ -91,7 +91,7 @@ def motion_at(element: ET.Element, now: float, loop: float) -> tuple[float, floa
 def _along(path: str, progress: float) -> tuple[float, float]:
     segments: list[tuple[float, float, float, float]] = []
     x = y = 0.0
-    for command, arguments in re.findall(r"([MVvh])([^MVvh]*)", path):
+    for command, arguments in re.findall(r"([MVvHh])([^MVvHh]*)", path):
         values = numbers(arguments)
         nx, ny = x, y
         if command == "M":
@@ -99,6 +99,8 @@ def _along(path: str, progress: float) -> tuple[float, float]:
             continue
         if command == "V":
             ny = values[0]
+        elif command == "H":
+            nx = values[0]
         elif command == "v":
             ny = y + values[0]
         else:

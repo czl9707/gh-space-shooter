@@ -78,14 +78,14 @@ class Decoded:
             groups.remove(group)
             self.bullets = group.findall(f"{SVG}use")
             self.bullet_matrix = numbers(group.get("transform"))
-        self.ship = groups[-1]
+        self.ship = groups.pop()
         self.explosions = [
             path for g in groups if g.get("stroke-linecap") for path in g.findall(f"{SVG}path")
         ]
         self.enemies = [
             (g, path)
             for g in groups
-            if not g.get("stroke-linecap") and g is not self.ship
+            if not g.get("stroke-linecap")
             for path in g.findall(f"{SVG}path")
         ]
         self.enemies += [
@@ -171,10 +171,18 @@ def test_bullets_match_every_frame(game):
 
 
 def test_ship_matches_every_frame(game):
+    outer = numbers(game.ship.get("transform"))
+    inner = game.ship.find(f"{SVG}g")
     for index, frame in enumerate(game.frames):
-        offset = value_at(game.ship, "transform", game.time(index), game.loop, "translate")
-        x = numbers(offset or game.ship.get("transform"))[0]
-        assert x == pytest.approx(_px(frame.ship_x) + 6, abs=0.1), index
+        if inner is None:
+            x, y = outer
+        else:
+            position = motion_at(inner, game.time(index), game.loop)
+            scale_x, _, _, scale_y, left, top = outer
+            x = left + position[0] * scale_x + 0.49
+            y = top + position[1] * scale_y
+        assert x == pytest.approx(_px(frame.ship_x) + 6, abs=0.02), index
+        assert y == pytest.approx(190, abs=0.1), index
 
 
 def test_explosions_match_every_frame(game):
@@ -267,6 +275,14 @@ def test_paused_bullet_keeps_its_position():
     frames = [_frame(i, bullets=(BulletFrameState(0, 4, y),)) for i, y in enumerate(ys)]
     frames += [_frame(len(ys)), _frame(len(ys) + 1, bullets=(BulletFrameState(1, 5, 9.0),))]
     test_bullets_match_every_frame(Decoded(frames, 25))
+
+
+def test_ship_with_varying_speed_uses_key_times():
+    positions = [5.0, 6.0, 7.0, 7.0, 7.5, 8.0, 8.0]
+    decoded = Decoded([_frame(i, ship_x=x) for i, x in enumerate(positions)], 25)
+    for index, x in enumerate(positions):
+        shown = value_at(decoded.ship, "transform", decoded.time(index), decoded.loop, "translate")
+        assert numbers(shown)[0] == pytest.approx(_px(x) + 6, abs=0.1)
 
 
 def test_enemy_hit_on_last_frame():

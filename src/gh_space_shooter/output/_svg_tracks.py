@@ -79,21 +79,28 @@ def _tl_ship_breakpoints(xs: Sequence[float]) -> tuple[list[float], list[float]]
         times.append(time)
         positions.append(position)
 
+    full_step = max((abs(b - a) for a, b in zip(xs, xs[1:])), default=0.0)
     index = 1
     while index < len(xs):
         step = xs[index] - xs[index - 1]
         if abs(step) < 1e-9:
             index += 1
             continue
-        start = index - 1
-        while index < len(xs) and abs(xs[index] - xs[index - 1] - step) < 1e-6:
-            index += 1
-        add(start, xs[start])
+        add(index - 1, xs[index - 1])
+        pace = math.copysign(full_step, step)
+        if abs(step - pace) < 1e-6:
+            while index < len(xs) and abs(xs[index] - xs[index - 1] - pace) < 1e-6:
+                index += 1
         arrival: float = index - 1
         if index < len(xs):
-            rest = (xs[index] - xs[index - 1]) / step
-            if 1e-6 < rest < 1:
+            rest = (xs[index] - xs[index - 1]) / pace
+            settled = index + 1 == len(xs) or xs[index + 1] == xs[index]
+            if 1e-6 < rest < 1 and (settled or (xs[index + 1] - xs[index]) * pace < 0):
                 arrival += rest
+                index += 1
+            elif arrival == times[-1]:
+                # Neither a full step nor an arrival: keep the sample as it is.
+                arrival = index
                 index += 1
         add(arrival, xs[index - 1])
     return times, positions
