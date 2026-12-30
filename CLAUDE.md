@@ -43,7 +43,7 @@ export GH_TOKEN=your_token_here
 
 **Current main usage**: GitHub Action that automatically updates a game GIF in user repositories daily (see `.github/workflows/` for the action definition).
 
-**Web App**: A static site in `web/`, hosted on GitHub Pages, runs this package in the visitor's browser through a small custom CPython + Pillow WebAssembly build. A Cloudflare Worker in `worker/` looks up contributions, so the GitHub token stays private. See `web/README.md` for details. The renderer must not import network or CLI libraries (`tests/test_import_isolation.py`).
+**Web App**: A static site in `web/`, hosted on GitHub Pages, runs this package in the visitor's browser through a small custom CPython + Pillow WebAssembly build. A Cloudflare Worker in `worker/` looks up contributions, so the GitHub token stays private. The build leaves out Python and C code that the site does not use, so new library calls may need a change in `web/runtime/cuts.txt` or `c-cuts.txt`. See `web/README.md` for details. The renderer must not import network or CLI libraries (`tests/test_import_isolation.py`).
 
 ## Architecture Overview
 

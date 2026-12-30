@@ -12,21 +12,20 @@ async function fetchCompressed(name, type) {
 async function start() {
   // Compiles while it downloads, next to fetching the Python code.
   const wasm = fetchCompressed("runtime.wasm", "application/wasm");
-  const app = fetchCompressed("app.zip", "application/zip").then((r) => r.arrayBuffer());
-  let wasmFailed;
-  const failure = new Promise((_, reject) => (wasmFailed = reject));
-  return Promise.race([
-    failure,
-    startPython(createModule, new Uint8Array(await app), {
-      instantiateWasm(imports, done) {
-        WebAssembly.instantiateStreaming(wasm, imports).then(
-          ({ instance, module }) => done(instance, module),
-          wasmFailed,
-        );
-        return {};
-      },
-    }),
-  ]);
+  const app = fetchCompressed("app.bin", "application/octet-stream").then((r) => r.arrayBuffer());
+  return startPython(createModule, new Uint8Array(await app), {
+    instantiate: async (imports) =>
+      (await WebAssembly.instantiateStreaming(wasm, imports)).instance,
+    compileRare() {
+      // Python cannot pause here, so this request must finish before going on.
+      const request = new XMLHttpRequest();
+      request.open("GET", "rare.wasm?v=__VERSION__", false);
+      request.responseType = "arraybuffer";
+      request.send();
+      if (request.status !== 200) throw new Error(`Could not load rare.wasm (${request.status})`);
+      return new WebAssembly.Module(request.response);
+    },
+  });
 }
 
 const python = start();

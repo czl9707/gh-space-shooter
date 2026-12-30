@@ -215,6 +215,13 @@
             }
         }
 
+        @media (max-width: 600px) {
+            .row:has(.form-group) {
+                flex-direction: column;
+                align-items: stretch;
+            }
+        }
+
         .form-group {
             & label {
                 display: block;
@@ -439,6 +446,10 @@
             text-align: center;
             color: var(--color-text-secondary);
             font-size: var(--font-size-sm);
+
+            & a {
+                color: var(--color-border-focus);
+            }
         }
     </style>
 </head>
@@ -512,7 +523,8 @@
     </main>
 
     <footer class="footer">
-        @Zane Chen 2026-present. All rights reserved.
+        <p>Original <a href="https://github.com/czl9707/gh-space-shooter" target="_blank" rel="noopener noreferrer">gh-space-shooter</a> by Zane Chen.
+            Browser version by <a href="https://github.com/qb20nh/gh-space-shooter" target="_blank" rel="noopener noreferrer">qb20nh</a>. MIT License.</p>
     </footer>
 
     <script type="module" src="app.js"></script>

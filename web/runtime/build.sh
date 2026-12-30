@@ -3,6 +3,7 @@
 # WebAssembly file, with everything the renderer does not use left out.
 #
 # Usage: web/runtime/build.sh <work-dir> <output-dir>
+# With AUDIT=1, it keeps what audit.mjs needs to examine the Python code.
 # The work directory keeps downloads and object files, so later runs are quick.
 # It is never cleaned: use a new one after changing versions or flags.
 set -euo pipefail
@@ -74,12 +75,22 @@ export EMSDK_QUIET=1
 # shellcheck disable=SC1091
 source "$EMSDK_DIR/emsdk_env.sh"
 
+echo "Packing the Python code"
+export PYTHONDONTWRITEBYTECODE=1
+"$HOST_PYTHON" "$HERE/bundle.py" "$WORK" "$OUT"
+
+# Copies of the C sources without what this Python code cannot reach.
+BUILD=$WORK/${AUDIT:+audit-}build
+"$HOST_PYTHON" "$HERE/prepare.py" "$WORK" "$BUILD" "$OUT" ${AUDIT:+--audit}
+CPYTHON=$BUILD/python
+PIL=$BUILD/pillow
+
 # Link-time optimisation lets the linker drop unused code across all libraries.
 SIZE="-Os -flto -sSUPPORT_LONGJMP=wasm"  # Set-up code, which runs once.
 SPEED="-O3 -flto -sSUPPORT_LONGJMP=wasm" # The interpreter, drawing and encoding.
 
-TARGET=$WORK/target
-build_python() {
+TARGET=$BUILD/target
+configure_python() {
   mkdir -p "$TARGET"
   cd "$TARGET"
   cp "$CPYTHON/Tools/wasm/emscripten/config.site-wasm32-emscripten" config.site
@@ -90,20 +101,34 @@ build_python() {
     LIBSQLITE3_LIBS=-lsqlite3 ZLIB_LIBS=-lz BZIP2_LIBS=-lbz2 \
     emconfigure "$CPYTHON/configure" -C \
     --host=wasm32-unknown-emscripten --build="$("$CPYTHON/config.guess")" \
-    --with-build-python="$HOST_PYTHON" --without-pymalloc --without-doc-strings \
+    --with-build-python="$HOST_PYTHON" --without-pymalloc --without-mimalloc --without-doc-strings \
     --disable-test-modules --disable-ipv6 --with-ensurepip=no
+  cp Modules/config.c all-modules.c
+}
+build_python() {
+  cd "$TARGET"
+  # List only the modules that the Python code imports.
+  awk -F'"' 'NR == FNR { if (/^@/) keep[substr($0, 2)]; next }
+    /^ *[{]"[a-z_]+", / && !($2 in keep) { next } 1' "$OUT/names.txt" all-modules.c >config.new
+  cmp -s config.new Modules/config.c || cp config.new Modules/config.c
   # Set the flags only now: optimising each of configure's probes is slow.
   # binascii has its own checksum code, so it does not need zlib.
   emmake make -j"$JOBS" OPT="-DNDEBUG $SPEED" MODULE_BINASCII_CFLAGS= libpython3.14.a
 }
-if [ ! -f "$TARGET/libpython3.14.a" ]; then
-  echo "Building Python for WebAssembly"
-  (logged target build_python)
+if [ ! -f "$TARGET/all-modules.c" ]; then
+  echo "Configuring Python for WebAssembly"
+  (logged configure configure_python)
 fi
+echo "Building Python for WebAssembly"
+(logged target build_python)
 
 compile() { # <name> <flags> <source...>: one archive per library
-  local name=$1 flags=$2 dir=$WORK/obj/$1
+  local name=$1 flags=$2 key dir
   shift 2
+  # The same flags and sources give the same objects.
+  key=$({ echo "$flags"; cat "$@" "$HERE"/freetype/*.h "$HERE"/freetype/*/*/*.h; } | sha256sum | cut -c1-12)
+  dir=$WORK/obj/$name-$key
+  ARCHIVES+=("$dir/lib.a")
   [ -f "$dir/lib.a" ] && return
   echo "Building $name"
   mkdir -p "$dir"
@@ -112,20 +137,17 @@ compile() { # <name> <flags> <source...>: one archive per library
     "emcc $flags -c \"\$2\" -o \"\$0/\$1.o\"" "$dir"
   emar rcs "$dir/lib.a" "$dir"/*.o
 }
+ARCHIVES=()
 
-FT=$WORK/freetype-$FREETYPE
+FT=$BUILD/freetype
 FT_INCLUDES="-I$HERE/freetype -I$FT/include -DFT_CONFIG_OPTIONS_H='<ftoption-small.h>'"
 compile freetype "$SIZE $FT_INCLUDES -DFT2_BUILD_LIBRARY" \
-  "$FT"/src/{autofit/autofit,base/ftbase,base/ftbitmap,base/ftdebug,base/ftglyph,base/ftinit,base/ftmm,base/ftstroke,base/ftsystem,psnames/psnames,raster/raster,sfnt/sfnt,smooth/smooth,truetype/truetype}.c
+  "$FT"/src/{autofit/autofit,base/ftbase,base/ftbitmap,base/ftdebug,base/ftglyph,base/ftinit,base/ftmm,base/ftstroke,base/ftsystem,sfnt/sfnt,smooth/smooth,truetype/truetype}.c
 
-WP=$WORK/libwebp-$WEBP
+WP=$BUILD/webp
 compile webp "$SPEED -I$WP" \
   "$WP"/src/{dec,demux,dsp,enc,mux,utils}/*.c "$WP"/sharpyuv/*.c
 
-PIL=$WORK/pillow
-if [ ! -d "$PIL" ]; then
-  "$HOST_PYTHON" "$HERE/prepare.py" "$WORK/pillow-$PILLOW" "$PIL"
-fi
 PY_INCLUDES="-I$CPYTHON/Include -I$TARGET"
 PIL_FLAGS="$SPEED $PY_INCLUDES $FT_INCLUDES -I$WP/src -I$PIL/libImaging -DPILLOW_VERSION='\"$PILLOW\"'"
 compile pillow "$PIL_FLAGS" \
@@ -136,16 +158,28 @@ compile pillow-webp "$PIL_FLAGS -DImagingSectionEnter=WebPSectionEnter -DImaging
 
 echo "Linking"
 # shellcheck disable=SC2046,SC2086
-emcc $SPEED $PY_INCLUDES "$HERE/main.c" \
-  "$WORK/obj/pillow/lib.a" "$WORK/obj/pillow-webp/lib.a" "$WORK/obj/webp/lib.a" "$WORK/obj/freetype/lib.a" \
-  "$TARGET/libpython3.14.a" $(find "$TARGET/Modules" -name '*.a') \
+emcc $SPEED $PY_INCLUDES ${AUDIT:+-DAUDIT} "$HERE/main.c" \
+  "${ARCHIVES[@]}" "$TARGET/libpython3.14.a" $(find "$TARGET/Modules" -name '*.a') \
   -o "$OUT/runtime.mjs" \
-  -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker,node \
+  -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker,node -sFILESYSTEM=0 \
   -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=2GB -sSTACK_SIZE=5MB \
-  -sEXPORTED_FUNCTIONS=_malloc,_free,_PyRun_SimpleString \
-  -sFORCE_FILESYSTEM -sEXPORTED_RUNTIME_METHODS=FS,ccall,HEAPU8 \
+  -sALLOW_TABLE_GROWTH \
+  -sEXPORTED_FUNCTIONS=_malloc -sEXPORTED_RUNTIME_METHODS=ccall,HEAPU8 \
   ${LINK_FLAGS:-}
 
-echo "Packing the Python code"
-"$HOST_PYTHON" "$HERE/bundle.py" "$WORK" "$OUT/app.zip"
+if [ -z "${AUDIT:-}" ]; then
+  echo "Moving out functions that normal use never runs"
+  # Custom descriptors are too new for browsers.
+  SPLIT="$EMSDK_DIR/upstream/bin/wasm-split --all-features --disable-custom-descriptors"
+  mv "$OUT/runtime.wasm" "$BUILD/whole.wasm"
+  $SPLIT --instrument "$BUILD/whole.wasm" -o "$OUT/instrumented.wasm"
+  for run in svg:60 gif:6 webp:6; do
+    echo "${run%:*} ${run#*:}"
+  done | xargs -P "$JOBS" -L1 sh -c \
+    "node '$HERE/profile.mjs' '$OUT' instrumented.wasm \"$BUILD/\$0.profile\" \$0 \$1"
+  $SPLIT --merge-profiles "$BUILD"/{svg,gif,webp}.profile -o "$BUILD/profile"
+  mv "$OUT/instrumented.wasm" "$BUILD/"
+  $SPLIT "$BUILD/whole.wasm" --profile="$BUILD/profile" \
+    -o1 "$OUT/runtime.wasm" -o2 "$OUT/rare.wasm" ${LINK_FLAGS:+-g}
+fi
 ls -l "$OUT"

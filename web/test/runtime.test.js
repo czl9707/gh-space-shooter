@@ -3,14 +3,14 @@
 // compare each format with the command line tool's output.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { before, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { startPython } from "../src/python.js";
+import { loaded, startFrom } from "../runtime/node.js";
 import { sampleData } from "./sample.js";
 
 const runtimeDir = path.resolve(process.env.RUNTIME_DIR ?? "build/runtime");
@@ -19,10 +19,7 @@ const compare = fileURLToPath(new URL("compare.py", import.meta.url));
 
 let python;
 before(async () => {
-  const { default: createModule } = await import(
-    pathToFileURL(path.join(runtimeDir, "runtime.mjs"))
-  );
-  python = await startPython(createModule, await readFile(path.join(runtimeDir, "app.zip")));
+  python = await startFrom(runtimeDir);
 });
 
 const text = (bytes, start, end) => new TextDecoder("latin1").decode(bytes.slice(start, end));
@@ -38,6 +35,7 @@ for (const [format, strategy, matches] of [
     const request = { data: sampleData(), strategy, format, seed: 1 };
     const bytes = python.render(request);
     assert.ok(matches(bytes));
+    assert.equal(loaded.rare, 0, "a normal request needed the file with rare code");
     if (!reference) return t.diagnostic("REFERENCE_PYTHON is not set, so nothing was compared");
 
     const folder = await mkdtemp(path.join(tmpdir(), "web-render-"));
@@ -61,5 +59,6 @@ test("reports an error and keeps working afterwards", () => {
     () => python.render({ data: sampleData(4), strategy: "nope", format: "svg" }),
     /KeyError.*nope/,
   );
+  assert.equal(loaded.rare, 1);
   assert.ok(python.render({ data: sampleData(4), strategy: "row", format: "svg" }).length > 0);
 });

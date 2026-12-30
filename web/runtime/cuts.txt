@@ -5,6 +5,7 @@
 # for unusual contribution graphs.
 
 [PIL.Image]
+_apply_env_variables: pass
 # Image formats: web_render.py imports the two it needs.
 preinit: pass
 init: pass
@@ -55,6 +56,7 @@ ImageDraw.shape
 FreeTypeFont.getmask
 FreeTypeFont.getlength
 load_default_imagefont
+truetype: return FreeTypeFont(font, size, index, encoding, layout_engine)
 
 [PIL.ImageText]
 Text.embed_color
@@ -100,6 +102,10 @@ _Operand.__ge__
 
 [PIL._deprecate]
 deprecate: pass
+
+[_frozen_importlib]
+# All modules are built in or come from app.bin.
+_install_external_importers
 
 [random]
 # Seeds are whole numbers, and nothing saves the state.

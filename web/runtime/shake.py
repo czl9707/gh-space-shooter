@@ -299,6 +299,19 @@ class Modules(dict[str, Module]):
         return module
 
 
+def subject(item: ast.stmt) -> str | None:
+    """The name that a statement such as ``del X`` or ``X.register(Y)`` is about.
+
+    It matters only if the name itself is kept.
+    """
+    match item:
+        case ast.Delete(targets=[ast.Name(id=name)]):
+            return name
+        case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="register"))):
+            return name
+    return None
+
+
 def index(module: Module, body: list[ast.stmt]) -> None:
     for item in body:
         if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
@@ -318,6 +331,8 @@ def index(module: Module, body: list[ast.stmt]) -> None:
                 module.scope[name].append(item)
         elif isinstance(item, ast.AugAssign) and isinstance(item.target, ast.Name):
             module.scope[item.target.id].append(item)
+        elif name := subject(item):
+            module.scope[name].append(item)
         elif isinstance(item, (ast.If, ast.Try)):
             module.always.append(item)
             for block in blocks(item):
@@ -471,7 +486,7 @@ def resolve_c_modules(tree: ast.Module, c_modules: dict[str, set[str]]) -> None:
 
 
 # Modules that exist elsewhere but not in this runtime.
-ABSENT = {"_sha2", "threading", "_ctypes", "_opcode", "_pickle", "_typing", "annotationlib"}
+ABSENT = {"_sha2", "threading", "nt", "_winapi"}
 
 
 def names_used_at_import(item: ast.stmt) -> set[str]:
@@ -497,6 +512,10 @@ def absolute_name(module: Module, item: ast.ImportFrom) -> str:
     parts = module.name.split(".")
     parts = parts[: len(parts) - item.level + module.is_package]
     return ".".join([*parts, *([item.module] if item.module else [])])
+
+
+# Modules that others register under a second name.
+MODULE_ALIASES = {"collections.abc": "_collections_abc", "os.path": "posixpath"}
 
 
 class Shaker:
@@ -535,6 +554,7 @@ class Shaker:
             self._visit(node, module, local)
 
     def use_module(self, name: str) -> None:
+        name = MODULE_ALIASES.get(name, name)
         parent = name.rpartition(".")[0]
         if parent:
             self.use_module(parent)
@@ -543,6 +563,7 @@ class Shaker:
         module = self.modules.get(name)
         if module is None:
             self.missing.add(name)
+            self.reasons.setdefault(name, self.current)
             return
         self.live_modules.add(name)
         self.reasons[name] = self.current
@@ -624,19 +645,26 @@ class Shaker:
         if isinstance(node, ast.Name):
             if node.id in local:
                 return local[node.id]
-            items = module.scope.get(node.id, [])
-            targets = {
-                self._import_target(item, module)
-                for item in items
-                if isinstance(item, (ast.Import, ast.ImportFrom))
-            }
-            if len(items) == len(targets) == 1:
-                return targets.pop()
-        elif isinstance(node, ast.Attribute):
+            return self._imported_module(module, node.id)
+        if isinstance(node, ast.Attribute):
             parent = self._module_of(node.value, module, local)
+            if parent in self.modules:
+                # Such as ``path`` in ``os``, which is really ``posixpath``.
+                if target := self._imported_module(self.modules[parent], node.attr):
+                    return target
             if parent and f"{parent}.{node.attr}" in self.modules:
                 return f"{parent}.{node.attr}"
         return None
+
+    def _imported_module(self, module: Module, name: str) -> str | None:
+        """The module that a name at the top of ``module`` always stands for."""
+        items = [item for item in module.scope.get(name, []) if not subject(item)]
+        targets = {
+            self._import_target(item, module)
+            for item in items
+            if isinstance(item, (ast.Import, ast.ImportFrom))
+        }
+        return targets.pop() if len(items) == len(targets) == 1 else None
 
     def _import_target(self, item, module: Module) -> str | None:
         (alias,) = item.names
@@ -651,6 +679,7 @@ class Shaker:
             self.use_module(alias.name)
             return
         source = absolute_name(module, item)
+        source = MODULE_ALIASES.get(source, source)
         self.use_module(source)
         if alias.name == "*":
             return

@@ -1,0 +1,220 @@
+# C functions that the web app cannot reach, although live code refers to them.
+# prepare.py replaces each body: by default with a trap, which stops the program
+# with an error, or with the code that follows a colon. Empty brackets after a
+# name empty a table instead. A star stands for the whole file, and \n for a new line. A build for audit.mjs keeps the functions marked with an
+# exclamation mark.
+
+[python/Python/pythonrun.c]
+# All Python code comes compiled, so the parser and compiler can go.
+!PyRun_StringFlags
+!PyRun_FileExFlags
+!Py_CompileStringObject
+# main.c shows errors itself.
+_PyErr_PrintEx: PyErr_Clear();
+handle_system_exit: return;
+
+[python/Python/bltinmodule.c]
+!builtin_compile_impl
+!builtin_eval_impl
+
+[python/Python/Python-ast.c]
+!_PyAST_Fini: return;
+
+[python/Python/import.c]
+# All modules are built in or in memory: no files, no search path.
+_PyImport_InitExternal: return PyStatus_Ok();
+
+[python/Python/initconfig.c]
+# There is no command line.
+config_usage: return;
+config_envvars_usage: return;
+config_xoptions_usage: return;
+
+[python/Modules/getpath.c]
+_PyConfig_InitPathConfig: return PyStatus_Ok();
+
+[python/Python/gc.c]
+# Reference counts free all but objects in loops, and few renders make those.
+_Py_RunGC: return;
+_Py_ScheduleGC: return;
+_PyGC_Collect: return 0;
+_PyGC_CollectNoFail: return;
+
+[python/Python/codecs.c]
+# The interpreter handles UTF-8 and ASCII without looking for a codec.
+_PyCodec_InitRegistry: interp->codecs.search_path = PyList_New(0); interp->codecs.search_cache = PyDict_New(); interp->codecs.error_registry = PyDict_New(); interp->codecs.initialized = 1; return PyStatus_Ok();
+
+[python/Objects/unicodeobject.c]
+config_get_codec_name: return 0;
+
+[python/Python/errors.c]
+# Error messages cannot quote source code that was left out.
+_PyErr_ProgramDecodedTextObject: return NULL;
+# There is nowhere to print errors from places that cannot raise them.
+format_unraisable_v: PyErr_Clear();
+
+[python/Python/traceback.c]
+_Py_DisplaySourceLine: return 0;
+_Py_DumpTraceback: return;
+_Py_DumpTracebackThreads: return NULL;
+
+[python/Python/suggestions.c]
+_Py_CalculateSuggestions: return NULL;
+
+[python/Python/pylifecycle.c]
+# Python data structures that are damaged beyond repair: say so and stop.
+fatal_error: fprintf(stderr, "%s: %s\n", prefix ? prefix : "Fatal error", msg ? msg : ""); abort();
+# Closing the page ends the interpreter, and there is only one.
+_Py_Finalize: return 0;
+Py_EndInterpreter: return;
+new_interpreter: return PyStatus_Ok();
+_Py_DumpExtensionModules: return;
+# There is no sys.stdin, sys.stdout or sys.stderr, and no open().
+init_sys_streams: return PyStatus_Ok();
+init_set_builtins_open: return PyStatus_Ok();
+init_import_site: return PyStatus_Ok();
+
+[python/Python/crossinterp.c]
+_PyPickle_LoadFromXIData
+_Py_CallInInterpreter: return func(arg);
+_Py_CallInInterpreterAndRawFree: int result = func(arg); PyMem_RawFree(arg); return result;
+_PyXI_Fini: return;
+_PyXI_FiniTypes: return;
+
+[python/Python/instrumentation.c]
+_Py_CreateMonitoringObject: Py_RETURN_NONE;
+# Nothing profiles, traces or debugs the code.
+!_Py_Instrument: return 0;
+!_Py_call_instrumentation
+!_Py_call_instrumentation_arg
+!_Py_call_instrumentation_2args
+!_Py_call_instrumentation_jump
+!_Py_call_instrumentation_exc2
+!_Py_call_instrumentation_line
+!_Py_call_instrumentation_instruction
+!_PyInstrumentation_BranchesIterator
+
+[python/Python/legacy_tracing.c]
+!_PyEval_SetOpcodeTrace
+!_PyEval_SetProfile: return 0;
+!_PyEval_SetProfileAllThreads
+!_PyEval_SetTrace: return 0;
+!_PyEval_SetTraceAllThreads
+
+[python/Python/perf_trampoline.c]
+_PyPerfTrampoline_Init: return 0;
+_PyPerfTrampoline_Fini: return 0;
+_PyPerfTrampoline_AfterFork_Child: return PyStatus_Ok();
+
+[python/Python/tracemalloc.c]
+_PyTraceMalloc_Init: return PyStatus_Ok();
+_PyTraceMalloc_Start: return 0;
+_PyTraceMalloc_Fini: return;
+_PyMem_DumpTraceback: return;
+
+[python/Modules/faulthandler.c]
+_PyFaulthandler_Init: return PyStatus_Ok();
+
+[python/Modules/_datetimemodule.c]
+_PyDateTime_InitTypes: return PyStatus_Ok();
+
+# Syntax that the code does not use: template strings and type parameters.
+
+[python/Objects/interpolationobject.c]
+_PyInterpolation_InitTypes: return PyStatus_Ok();
+_PyInterpolation_Build
+
+[python/Objects/templateobject.c]
+_PyTemplate_Build
+
+[python/Objects/typevarobject.c]
+_Py_initialize_generic: return 0;
+_Py_make_typevar
+_Py_make_paramspec
+_Py_make_typevartuple
+_Py_make_typealias
+_Py_subscript_generic
+_Py_set_typeparam_default
+
+[python/Python/emscripten_syscalls.c]
+# These connect to JavaScript's file system, which is left out.
+*: ;
+
+[python/Python/emscripten_signal.c]
+*: ;
+
+[python/Include/internal/pycore_emscripten_signal.h]
+*: #define _Py_CHECK_EMSCRIPTEN_SIGNALS()\n#define _Py_CHECK_EMSCRIPTEN_SIGNALS_PERIODICALLY()\n#define Py_EMSCRIPTEN_SIGNAL_HANDLING 0\nstatic int _Py_emscripten_signal_clock = 1;
+
+[python/Python/crossinterp_data_lookup.h]
+_register_builtins_for_crossinterpreter_data: return;
+
+[python/Python/_warnings.c]
+# There is nowhere to print warnings.
+do_warn: Py_RETURN_NONE;
+warn_explicit: Py_RETURN_NONE;
+
+[python/Python/intrinsics.c]
+# Only except* uses this.
+prep_reraise_star
+
+[python/Python/sysmodule.c]
+sys_displayhook
+list_stdlib_module_names: return PyFrozenSet_New(NULL);
+
+[python/Modules/_io/_iomodule.c]
+_io_open_impl
+
+# The code never copies or pickles objects.
+
+[python/Objects/typeobject.c]
+object___getstate___impl
+object___reduce___impl
+object___reduce_ex___impl
+
+[python/Modules/arraymodule.c]
+array_array___reduce_ex___impl
+
+# Functions that share a name with one that the code uses.
+
+[python/Objects/codeobject.c]
+code_new_impl
+code_replace_impl
+
+[python/Objects/bytesobject.c]
+_PyBytes_FormatEx
+
+[python/Objects/genericaliasobject.c]
+_Py_subs_parameters
+
+[python/Objects/exceptions.c]
+exceptiongroup_split_recursive
+
+[python/Objects/complexobject.c]
+# No code uses complex numbers.
+complex_as_number[]
+actual_complex_new
+complex_richcompare
+complex_repr
+
+[pillow/_imaging.c]
+_transform
+_convert_matrix
+_getextrema
+_font_new
+_font_getmask
+_font_getsize
+
+# Pictures keep their exact colours, so no lossy WebP code runs.
+
+[webp/src/enc/webp_enc.c]
+InitVP8Encoder
+
+[webp/src/dec/vp8_dec.c]
+VP8New
+
+[freetype/src/base/ftstroke.c]
+# Text has no outline.
+FT_Stroker_New
+FT_Glyph_Stroke
+FT_Glyph_StrokeBorder
