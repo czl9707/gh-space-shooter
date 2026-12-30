@@ -80,8 +80,13 @@ class Decoded:
             self.bullets = group.findall(f"{SVG}use")
             self.bullet_matrix = numbers(group.get("transform"))
         self.ship = groups.pop()
+        # Longer bursts expand inside a group whose unit is a grid cell.
         self.explosions = [
-            path for g in groups if g.get("stroke-linecap") for path in g.findall(f"{SVG}path")
+            (numbers(cells.get("transform")), path)
+            for g in groups
+            if g.get("stroke-linecap")
+            for cells in g.findall(f"{SVG}g")
+            for path in cells.findall(f"{SVG}path")
         ]
         # Bursts lasting a frame: one group per shape, moved by its own path.
         self.flashes = [
@@ -129,20 +134,20 @@ class Decoded:
         """Active explosions as (centre or None, colour, width, dots)."""
         now = self.time(index)
         found = []
-        for path in self.explosions:
-            points = dots(value_at(path, "d", now, self.loop))
+        for matrix, path in self.explosions:
             stroke = value_at(path, "stroke", now, self.loop)
-            if not stroke or not points:
+            if not stroke:
                 continue
+            assert path.get("vector-effect") == "non-scaling-stroke"
+            points = dots(value_at(path, "d", now, self.loop))
             width = int(value_at(path, "stroke-width", now, self.loop))
-            if path.get("vector-effect"):
-                center = value_at(path, "transform", now, self.loop, "translate")
-                cx, cy = numbers(center or path.get("transform"))
-                scale = float(value_at(path, "transform", now, self.loop, "scale"))
-                points = [(cx + x * scale, cy + y * scale) for x, y in points]
-                found.extend((stroke, width, x, y, 1.1) for x, y in points)
-            else:
-                found.extend((stroke, width, x, y, 0.0) for x, y in points)
+            center = value_at(path, "transform", now, self.loop, "translate")
+            cx, cy = numbers(center or path.get("transform"))
+            scale = float(value_at(path, "transform", now, self.loop, "scale"))
+            unit, _, _, _, left, top = matrix
+            for x, y in points:
+                place = left + (cx + x * scale) * unit, top + (cy + y * scale) * unit
+                found.append((stroke, width, *place, 1.1))
         height = float(self.root.get("height"))
         for flash in self.flashes:
             path = flash.find(f"{SVG}path")

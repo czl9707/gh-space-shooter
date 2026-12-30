@@ -569,11 +569,19 @@ def _tl_explosion_elements(
         return []
     # Destroying an enemy adds a short hit burst and then a long one on top of
     # it. Long bursts are the ones worth a moving slot.
-    return [
-        f'<g transform="translate({_tl_num(_TIE_SHIFT)} {_tl_num(_TIE_SHIFT)})" '
-        f'stroke-linecap="square"><g transform="scale({1 / _TIME_SHRINK:g} 1)">'
-        f'{"".join(exact)}</g>{"".join(moving)}</g>'
-    ]
+    parts: list[str] = []
+    if exact:
+        parts.append(
+            f'<g transform="matrix({1 / _TIME_SHRINK:g} 0 0 1 {_tl_num(_TIE_SHIFT)} '
+            f'{_tl_num(_TIE_SHIFT)})">{"".join(exact)}</g>'
+        )
+    if moving:
+        step = context.cell_size + context.cell_spacing
+        origin = _tl_num(context.padding + context.cell_size // 2 + _TIE_SHIFT)
+        parts.append(
+            f'<g transform="matrix({step} 0 0 {step} {origin} {origin})">{"".join(moving)}</g>'
+        )
+    return [f'<g stroke-linecap="square">{"".join(parts)}</g>']
 
 
 def _tl_blast_center(state: ExplosionFrameState, context: RenderContext) -> tuple[float, float]:
@@ -717,19 +725,24 @@ def _tl_moving_blasts(
             )
         )
 
+    step = context.cell_size + context.cell_spacing
     elements: list[str] = []
     for slot in _tl_pack_intervals(members, lambda blast: (blast.start, blast.start + length)):
         held = slot[-1].start + length >= frame_count
         last = profile[-1] if held else min(1.0, profile[-1] + steps[-1])
-        scales = ";".join(_tl_num(round(p / _EXPLOSION_UNITS, 5)) for p in (*profile, last))
+        scales = ";".join(_tl_num(round(p / _EXPLOSION_UNITS / step, 6)) for p in (*profile, last))
         begin = _tl_begin_list((blast.start for blast in slot), frame_duration)
         shapes = [shape(blast) for blast in slot]
         centers = [
-            " ".join(_tl_num(round(value, 2)) for value in _tl_blast_center(blast.state, context))
+            f"{_tl_num(round(blast.state.x, 3))} {_tl_num(round(blast.state.y, 3))}"
             for blast in slot
         ]
-        tracks = ""
-        if len(slot) > 1:
+        if len(slot) == 1:
+            base = f' d="{shapes[0]}" transform="translate({centers[0]})"'
+            tracks = ""
+        else:
+            # Both are animated all the time, so static values would never show.
+            base = ""
             frames = [0, *(blast.start for blast in slot[1:])]
             earliest = [0, *(blast.start + length for blast in slot[:-1])]
             tracks = _tl_discrete_track("d", frames, shapes, frame_duration, earliest)
@@ -741,8 +754,7 @@ def _tl_moving_blasts(
         # then leave a frame's exact start one phase behind.
         phases = f'keyTimes="{_tl_discrete_key_times(range(length), length)}" calcMode="discrete"'
         elements.append(
-            f'<path d="{shapes[0]}" transform="translate({centers[0]})" '
-            f'vector-effect="non-scaling-stroke">{tracks}'
+            f'<path{base} vector-effect="non-scaling-stroke">{tracks}'
             f'<animateTransform attributeName="transform" type="scale" additive="sum" '
             f'values="{scales}" {timing}/>'
             f'<animate attributeName="stroke" values="{";".join(c for c, _ in strokes)}" '
