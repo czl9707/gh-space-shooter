@@ -1,6 +1,7 @@
 """Decode generated SVGs and compare every object with the source frames."""
 
 import math
+import re
 import random
 
 import pytest
@@ -235,6 +236,20 @@ def test_explosions_match_every_frame(game):
                 width == w and abs(x - ex) <= slack and abs(y - ey) <= slack
                 for width, ex, ey in expected
             ), (index, w, x, y, expected)
+
+
+def test_scaled_up_shapes_fit_the_bounds_of_every_browser(game):
+    """Firefox and WebKit skip shapes whose bounds overflow 32 bits (1/60 and 1/64 px)."""
+    # Leave room for displays and pages that enlarge the image.
+    limit = 2**31 / 64 / 4
+    width = float(game.root.get("width"))
+    for element in game.root.iter():
+        scale = re.fullmatch(r"scale\((\S+) (\S+)\)", element.get("transform", ""))
+        if scale:
+            scale_x, scale_y = map(float, scale.groups())
+            assert scale_x * width < limit
+            # Only the ship is scaled up vertically.
+            assert scale_y * 20 < limit
 
 
 def test_stars_match_until_the_final_hold(game):

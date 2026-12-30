@@ -70,8 +70,12 @@ _EXPLOSION_UNITS = 4
 _ENEMY_WAVE_SIZE = 16
 _SHOTS_PER_PATH = 16
 
-# Reduces the travel that stands for waiting to a fraction of a pixel.
-_TIME_SHRINK = 100000
+# Reduce the travel that stands for waiting to a fraction of a pixel. Shapes are
+# scaled up by as much, and Firefox and Safari keep 32-bit bounds in 1/60 and 1/64
+# pixel: beyond those a shape is never painted. The ship is small, but flashes
+# spread over the whole width.
+_SHIP_TIME_SHRINK = 100000
+_FLASH_TIME_SHRINK = 5000
 
 # Flashes are stacked in cells taller than the canvas, so that at most one shows.
 _CELL = 250
@@ -538,7 +542,7 @@ def _tl_explosion_elements(
     parts: list[str] = []
     if exact:
         parts.append(
-            f'<g transform="matrix({1 / _TIME_SHRINK:g} 0 0 1 {_tl_num(_TIE_SHIFT)} '
+            f'<g transform="matrix({1 / _FLASH_TIME_SHRINK:g} 0 0 1 {_tl_num(_TIE_SHIFT)} '
             f'{_tl_num(_TIE_SHIFT)})">{"".join(exact)}</g>'
         )
     if moving:
@@ -627,7 +631,7 @@ def _tl_exact_blasts(
             f'<g><animateMotion path="{"".join(path).replace(_FLASH_STEP, "&f;")}" '
             f'begin="{_tl_begin_list([first], frame_duration)}" '
             f'dur="{_tl_seconds(last - first, frame_duration)}"/>'
-            f'<path d="{shape}" transform="scale({_TIME_SHRINK} 1)" '
+            f'<path d="{shape}" transform="scale({_FLASH_TIME_SHRINK} 1)" '
             f'stroke="{color}" stroke-width="{stroke_width}"/></g>'
         )
     return "".join(elements)
@@ -881,9 +885,9 @@ def _tl_ship_element(xs: list[float], context: RenderContext, frame_duration: in
     if motion:
         step = context.cell_size + context.cell_spacing
         return (
-            f'<g transform="matrix({step} 0 0 {1 / _TIME_SHRINK:.0e} '
+            f'<g transform="matrix({step} 0 0 {1 / _SHIP_TIME_SHRINK:.0e} '
             f'{_tl_num(round(left + _FLOOR_SHIFT, 2))} {_tl_num(y)})">'
-            f'<g transform="scale({_tl_num(1 / step)} {_TIME_SHRINK})">'
+            f'<g transform="scale({_tl_num(1 / step)} {_SHIP_TIME_SHRINK})">'
             f"{motion}{shapes}</g></g>"
         )
     centers = [
