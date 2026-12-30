@@ -59,7 +59,7 @@ _FRAME_LEAD = 0.004
 _STAR_LEAD = 0.03
 # Explosion shapes are written this many times larger than drawn, which gives
 # sub-pixel precision without decimal points.
-_EXPLOSION_UNITS = 10
+_EXPLOSION_UNITS = 4
 
 # Enemies hidden together, and shots per bullet path. Both trade a little markup
 # for less work per repaint.
@@ -513,17 +513,56 @@ def _tl_exact_blasts(
     context: RenderContext,
     frame_duration: int,
 ) -> str:
+    """Draw every explosion that shares one phase as a single flashing path.
+
+    The path is replaced while nothing is visible, which leaves plenty of room
+    for short key times, and then flashes for one frame per start time.
+    """
     color, stroke_width = _tl_explosion_stroke(progress, context)
-    frames = sorted({0} | {edge for start, end, _ in spans for edge in (start, end)})
-    active: dict[int, list[str]] = {frame: [] for frame in frames}
+    active: dict[int, list[str]] = {}
     for start, end, dots in spans:
-        for frame in frames[bisect_left(frames, start) : bisect_left(frames, end)]:
-            active[frame].append(dots)
-    values = ["".join(active[frame]) or _HIDDEN_PATH for frame in frames]
-    return (
-        f'<path d="{values[0]}" stroke="{color}" stroke-width="{stroke_width}">'
-        f'{_tl_discrete_track("d", frames, values, frame_duration)}</path>'
+        for frame in range(start, end):
+            active.setdefault(frame, []).append(dots)
+    flashes = sorted(active)
+
+    frames, earliest, values = [0], [0], ["".join(active[flashes[0]])]
+    for previous, frame in zip(flashes, flashes[1:]):
+        value = "".join(active[frame])
+        if value != values[-1]:
+            frames.append(frame)
+            earliest.append(previous + 1)
+            values.append(value)
+    track = (
+        _tl_discrete_track("d", frames, values, frame_duration, earliest)
+        if len(values) > 1
+        else ""
     )
+    return (
+        f'<path d="{values[0]}" stroke-width="{stroke_width}">{track}'
+        f'<set attributeName="stroke" to="{color}" '
+        f'begin="{_tl_begin_list(flashes, frame_duration)}" '
+        f'dur="{_tl_seconds(1, frame_duration)}"/></path>'
+    )
+
+
+def _tl_snapped_offset(center: float, offset: float, phases: Sequence[float]) -> int:
+    """Whole-unit offset that lands on the right pixel in the most phases."""
+    exact = offset * _EXPLOSION_UNITS
+    nearest = round(exact)
+    other = nearest + (1 if exact > nearest else -1)
+    targets = [math.floor(center + offset * phase) for phase in phases]
+    best, best_hits = nearest, -1
+    for candidate in (nearest, other):
+        step = candidate / _EXPLOSION_UNITS
+        hits = sum(
+            math.floor(center + _TIE_SHIFT + step * phase) == target
+            for phase, target in zip(phases, targets)
+        )
+        if hits == len(phases):
+            return candidate
+        if hits > best_hits:
+            best, best_hits = candidate, hits
+    return best
 
 
 def _tl_moving_blasts(
@@ -539,10 +578,16 @@ def _tl_moving_blasts(
     steps = [b - a for a, b in zip(profile, profile[1:]) if b > a]
     duration = _tl_seconds(length, frame_duration)
 
+    phases_seen = sorted(set(profile))
+
     def shape(blast: _Blast) -> str:
-        radius = blast.state.max_radius * _EXPLOSION_UNITS
+        x, y = _tl_blast_center(blast.state, context)
+        radius = blast.state.max_radius
         return _tl_dots(
-            (round(radius * math.cos(angle)), round(radius * math.sin(angle)))
+            (
+                _tl_snapped_offset(x, radius * math.cos(angle), phases_seen),
+                _tl_snapped_offset(y, radius * math.sin(angle), phases_seen),
+            )
             for angle in sorted(blast.state.particle_angles)
         )
 
