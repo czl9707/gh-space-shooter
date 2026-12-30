@@ -1,0 +1,20 @@
+{
+  "name": "gh-space-shooter-contributions",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  // Serves repeat lookups without calling GitHub, following Cache-Control.
+  "cache": { "enabled": true },
+  "vars": {
+    // The only site whose pages may read the replies. No path and no trailing slash.
+    "ALLOWED_ORIGIN": "https://qb20nh.github.io"
+  },
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 20, "period": 60 }
+    }
+  ]
+  // The GitHub token is a secret: npx wrangler secret put GH_TOKEN
+}

@@ -8,7 +8,7 @@ Transform your GitHub contribution graph into an epic space shooter game!
 
 ### Onetime Generation
 
-A [web interface](https://gh-space-shooter.kiyo-n-zane.com) is available for on-demand animation generation without installing anything locally.
+A [web interface](https://qb20nh.github.io/gh-space-shooter/) is available for on-demand animation generation without installing anything locally. It makes the animation in your browser; see [web/README.md](web/README.md).
 
 ### GitHub Action
 

@@ -11,14 +11,14 @@
     <meta name="language" content="English">
     <meta name="revisit-after" content="7 days">
     <meta name="theme-color" content="#0d1117">
-    <link rel="canonical" href="https://gh-space-shooter.kiyo-n-zane.com/">
+    <link rel="canonical" href="https://qb20nh.github.io/gh-space-shooter/">
 
     <!-- Open Graph Meta Tags -->
     <meta property="og:title" content="GitHub Space Shooter - Visualize Your Contributions">
     <meta property="og:description" content="Transform your GitHub contribution graph into an animated space shooter GIF. Choose from different animation strategies and share your coding year as a retro game.">
     <meta property="og:type" content="website">
-    <meta property="og:url" content="https://your-domain.com/">
-    <meta property="og:image" content="/og-image.gif">
+    <meta property="og:url" content="https://qb20nh.github.io/gh-space-shooter/">
+    <meta property="og:image" content="https://qb20nh.github.io/gh-space-shooter/og-image.gif">
     <meta property="og:image:alt" content="GitHub Space Shooter preview showing a contribution graph transformed into a space shooter game">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
@@ -29,14 +29,14 @@
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="GitHub Space Shooter - Visualize Your Contributions">
     <meta name="twitter:description" content="Transform your GitHub contribution graph into an animated space shooter GIF. Choose animation strategies and share your coding year as a retro game.">
-    <meta name="twitter:image" content="/og-image.gif">
+    <meta name="twitter:image" content="https://qb20nh.github.io/gh-space-shooter/og-image.gif">
     <meta name="twitter:image:alt" content="GitHub Space Shooter preview showing a contribution graph transformed into a space shooter game">
 
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
-    <link rel="manifest" href="/site.webmanifest">
-    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png">
+    <link rel="manifest" href="site.webmanifest">
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
     <title>GitHub Space Shooter</title>
 
     <!-- Structured Data (JSON-LD) -->
@@ -46,7 +46,7 @@
       "@type": "WebApplication",
       "name": "GitHub Space Shooter",
       "description": "Transform your GitHub contribution graph into an animated space shooter GIF",
-      "url": "https://your-domain.com/",
+      "url": "https://qb20nh.github.io/gh-space-shooter/",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Any",
       "offers": {
@@ -58,8 +58,8 @@
         "@type": "Person",
         "name": "Zane Chen"
       },
-      "screenshot": "/og-image.gif",
-      "browserRequirements": "Requires JavaScript"
+      "screenshot": "https://qb20nh.github.io/gh-space-shooter/og-image.gif",
+      "browserRequirements": "Requires JavaScript and WebAssembly"
     }
     </script>
     <style>
@@ -482,19 +482,19 @@
                 </div>
             </div>
             
-            <button class="btn" id="submitBtn" onclick="generationHandler()">Generate Animation</button>
+            <button class="btn" id="submitBtn">Generate Animation</button>
 
             <div id="skeleton">
-                <span>Generating your animation... This may take a moment.</span>
+                <span id="progress" role="status">Generating your animation...</span>
             </div>
-            <div id="error">Failed to generate animation</div>
+            <div id="error" role="alert">Failed to generate animation</div>
             <img id="gifImage" alt="Space Shooter animation">
             
             <div class="row actions">
                 <a id="gifImageDownload" download>
                     <button class="btn">Download Animation</button>
                 </a>
-                <button class="btn btn--secondary" onclick="shareHandler()">
+                <button class="btn btn--secondary" id="shareBtn">
                     Share
                     <svg viewBox="0 0 30 30" width="24" height="24" fill="currentColor">
                         <path d="M 23 3 A 4 4 0 0 0 19 7 A 4 4 0 0 0 19.09375 7.8359375 L 10.011719 12.376953 A 4 4 0 0 0 7 11 A 4 4 0 0 0 3 15 A 4 4 0 0 0 7 19 A 4 4 0 0 0 10.013672 17.625 L 19.089844 22.164062 A 4 4 0 0 0 19 23 A 4 4 0 0 0 23 27 A 4 4 0 0 0 27 23 A 4 4 0 0 0 23 19 A 4 4 0 0 0 19.986328 20.375 L 10.910156 15.835938 A 4 4 0 0 0 11 15 A 4 4 0 0 0 10.90625 14.166016 L 19.988281 9.625 A 4 4 0 0 0 23 11 A 4 4 0 0 0 27 7 A 4 4 0 0 0 23 3 z"/>
@@ -505,7 +505,7 @@
         </div>
 
         <div class="notices">
-            <p>Generation may be slow on the public instance due to server load.</p>
+            <p>Animations are made in your browser. GIF and WebP take longer than SVG.</p>
             <p>Web version has limited max frame count. Use the <a href="https://github.com/czl9707/gh-space-shooter" target="_blank" rel="noopener noreferrer">library</a> for full animations.</p>
             <p>Enjoying this? <a href="https://github.com/czl9707/gh-space-shooter" target="_blank" rel="noopener noreferrer">Give the repo a star!</a></p>
         </div>
@@ -515,61 +515,6 @@
         @Zane Chen 2026-present. All rights reserved.
     </footer>
 
-    <script>
-        const main = document.querySelector('main');
-        const gifImage = document.getElementById('gifImage');
-        const error = document.getElementById('error');
-        const downloadLink = document.getElementById('gifImageDownload');
-
-        let currentBlob = null;
-        let currentUsername = '';
-        let currentFormat = 'gif';
-
-        async function generationHandler() {
-            const username = document.getElementById('username').value.trim();
-            const strategy = document.getElementById('strategy').value;
-            const outputFormat = document.getElementById('format').value;
-
-            if (!username) return;
-
-            main.dataset.state = 'generating';
-            currentUsername = username;
-            currentFormat = outputFormat;
-
-            try {
-                const response = await fetch(`/api/generate?username=${encodeURIComponent(username)}&strategy=${encodeURIComponent(strategy)}&format=${encodeURIComponent(outputFormat)}`);
-
-                if (!response.ok) {
-                    const data = await response.json();
-                    throw new Error(data.detail || 'Failed to generate animation');
-                }
-
-                currentBlob = await response.blob();
-                const url = URL.createObjectURL(currentBlob);
-
-                gifImage.src = url;
-                downloadLink.href = url;
-                downloadLink.download = `${username}-space-shooter.${outputFormat}`;
-                main.dataset.state = 'success';
-            } catch (err) {
-                error.textContent = err.message;
-                main.dataset.state = 'error';
-            }
-        }
-
-        async function shareHandler() {
-            if (!currentBlob) return;
-
-            const shareData = {
-                title: 'GitHub Space Shooter',
-                text: `Check out my GitHub contribution graph as a space shooter!`,
-                files: [new File([currentBlob], `${currentUsername}-space-shooter.${currentFormat}`, { type: currentBlob.type })]
-            };
-
-            if (navigator.canShare && navigator.canShare(shareData)) {
-                await navigator.share(shareData);
-            }
-        }
-    </script>
+    <script type="module" src="app.js"></script>
 </body>
 </html>

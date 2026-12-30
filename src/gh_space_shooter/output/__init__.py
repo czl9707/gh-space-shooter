@@ -1,7 +1,7 @@
 """Output providers for different animation formats."""
 
+import os
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from .base import OutputProvider
@@ -52,7 +52,7 @@ def resolve_output_provider(
     Raises:
         ValueError: If file extension is not supported
     """
-    ext = Path(file_path).suffix.lower()
+    ext = os.path.splitext(file_path)[1].lower()
     spec = _output_spec_from_extension(ext)
     return spec.provider_class(file_path)
 

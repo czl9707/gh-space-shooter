@@ -1,0 +1,72 @@
+name: Deploy web app
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Keep the compiled runtime between runs
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/runtime-work
+          key: web-runtime-${{ hashFiles('web/runtime/**') }}
+
+      - name: Build the WebAssembly runtime
+        run: web/runtime/build.sh "$RUNNER_TEMP/runtime-work" "$RUNNER_TEMP/runtime"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Install the command line tool to compare with
+        run: uv sync
+
+      - name: Test the runtime
+        run: node --test web/test/*.test.js
+        env:
+          REFERENCE_PYTHON: .venv/bin/python
+          RUNTIME_DIR: ${{ runner.temp }}/runtime
+
+      - name: Assemble the site
+        run: web/build.sh "$RUNNER_TEMP/runtime" "$RUNNER_TEMP/site"
+        env:
+          CONTRIBUTIONS_API_URL: ${{ vars.CONTRIBUTIONS_API_URL }}
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

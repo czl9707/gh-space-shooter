@@ -1,37 +1,13 @@
 """GitHub API client for fetching contribution graph data."""
 
-from datetime import datetime
-from typing import TypedDict
-
 import httpx
 from dotenv import load_dotenv
 
 from .constants import NUM_WEEKS
+from .contributions import ContributionData, ContributionDay, ContributionWeek
 
 # Load environment variables from .env file
 load_dotenv()
-
-
-class ContributionDay(TypedDict):
-    """Represents a single day's contribution data."""
-
-    date: str
-    count: int
-    level: int  # 0-4 intensity level
-
-
-class ContributionWeek(TypedDict):
-    """Represents a week of contribution data."""
-
-    days: list[ContributionDay]
-
-
-class ContributionData(TypedDict):
-    """Complete contribution graph data."""
-
-    username: str
-    total_contributions: int
-    weeks: list[ContributionWeek]
 
 
 class GitHubAPIError(Exception):

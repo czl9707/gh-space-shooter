@@ -23,8 +23,12 @@ uv run pytest tests/test_strategies.py -v
 # Run a specific test
 uv run pytest tests/test_strategies.py::test_column_strategy -v
 
-# Run the web app (from app/ directory)
-uv run --project gh-space-shooter-app uvicorn main:app
+# Build the web app's WebAssembly runtime (slow the first time), then test it
+web/runtime/build.sh <work-dir> <runtime-dir>
+RUNTIME_DIR=<runtime-dir> node --test web/test/*.test.js
+
+# Test the Cloudflare Worker
+(cd worker && node --test)
 ```
 
 ## Environment Setup
@@ -39,7 +43,7 @@ export GH_TOKEN=your_token_here
 
 **Current main usage**: GitHub Action that automatically updates a game GIF in user repositories daily (see `.github/workflows/` for the action definition).
 
-**Web App**: A FastAPI-based web application is available in the `app/` directory for on-demand GIF generation. See `app/README.md` for details.
+**Web App**: A static site in `web/`, hosted on GitHub Pages, runs this package in the visitor's browser through a small custom CPython + Pillow WebAssembly build. A Cloudflare Worker in `worker/` looks up contributions, so the GitHub token stays private. See `web/README.md` for details. The renderer must not import network or CLI libraries (`tests/test_import_isolation.py`).
 
 ## Architecture Overview
 
@@ -52,7 +56,7 @@ This is a CLI tool that transforms GitHub contribution graphs into animated spac
      - `--write-dataurl-to` / `-wdt` - Generate WebP as data URL in HTML `<img>` tag and write to text file
      - `--output` / `-o` - Generate animated visualization (GIF or WebP)
      - `--write-dataurl-to` and `--output` are mutually exclusive
-2. **GitHubClient (`github_client.py`)** - Fetches contribution data via GitHub GraphQL API, returns typed `ContributionData` dict
+2. **GitHubClient (`github_client.py`)** - Fetches contribution data via GitHub GraphQL API, returns typed `ContributionData` dict (types in `contributions.py`)
 3. **Animator (`game/animator.py`)** - Main game loop that coordinates strategy execution and frame generation
 4. **GameState (`game/game_state.py`)** - Central state container holding ship, enemies, bullets, explosions
 5. **Renderer (`game/renderer.py`)** - Converts GameState to PIL Images each frame

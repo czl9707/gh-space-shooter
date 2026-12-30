@@ -24,3 +24,8 @@ my-contributions.json
 
 # Git worktrees
 .worktrees/
+
+# Web app
+node_modules/
+.wrangler/
+.dev.vars

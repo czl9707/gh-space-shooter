@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, List
 from PIL import ImageDraw
 
 from ..constants import SHIP_SHOOT_COOLDOWN
-from ..github_client import ContributionData
+from ..contributions import ContributionData
 from .drawables import Bullet, Drawable, Enemy, Explosion, Ship, Starfield
 
 if TYPE_CHECKING:

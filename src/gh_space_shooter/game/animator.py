@@ -4,7 +4,7 @@ from typing import Iterator
 
 from PIL import Image
 
-from ..github_client import ContributionData
+from ..contributions import ContributionData
 from .game_state import GameState
 from .render_context import RenderContext
 from .renderer import Renderer

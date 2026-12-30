@@ -5,7 +5,7 @@ from typing import Any, Iterator
 from .game.animator import Animator
 from .game.raster_animation import generate_raster_frames
 from .game.strategies.base_strategy import BaseStrategy
-from .github_client import ContributionData
+from .contributions import ContributionData
 from .output import resolve_output_provider
 from .output.base import OutputProvider
 

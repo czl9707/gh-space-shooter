@@ -1,0 +1,157 @@
+# Functions and classes that the web app cannot reach, although other code
+# shares their name or mentions them. bundle.py deletes them, or gives them the
+# body that follows a colon. audit.mjs lists candidates: functions in the bundle
+# that never ran. Read a candidate before adding it, because some code only runs
+# for unusual contribution graphs.
+
+[PIL.Image]
+# Image formats: web_render.py imports the two it needs.
+preinit: pass
+init: pass
+_import_plugin_for_extension
+# Nothing opens an existing image, so there is no metadata or lazy loading.
+open
+Image.getexif
+Image.close
+Image.frombytes
+_getdecoder
+Exif.*
+# Only GIF and WebP saving, which read pixels through the C code.
+Image.tobytes
+Image.getdata
+Image.has_transparency_data
+Image.getextrema
+Image.putpixel
+_conv_type_shape
+# Images are only drawn on, composed, cropped and converted.
+Image.__eq__
+Image.__enter__
+Image.__exit__
+Image._copy
+Image.alpha_composite
+Image.quantize
+Image.transform
+Image.__transformer
+ImageTransformHandler
+ImagePointHandler
+ImagePointTransform.*
+_getscaleoffset
+merge
+getmodetype
+
+[PIL.ImageFile]
+# Base classes for reading files.
+ImageFile.*
+StubImageFile
+_get_oserror
+
+[PIL.ImageDraw]
+# The font is always given.
+ImageDraw.getfont
+ImageDraw._getfont
+ImageDraw.shape
+
+[PIL.ImageFont]
+FreeTypeFont.getmask
+FreeTypeFont.getlength
+load_default_imagefont
+
+[PIL.ImageText]
+Text.embed_color
+Text.stroke
+
+[PIL.ImagePalette]
+ImagePalette.save
+ImagePalette.getdata
+raw
+
+[PIL.ImageMath]
+# The GIF writer uses only max, convert and multiplication.
+_Operand.__bool__
+_Operand.__abs__
+_Operand.__pos__
+_Operand.__neg__
+_Operand.__add__
+_Operand.__radd__
+_Operand.__sub__
+_Operand.__rsub__
+_Operand.__rmul__
+_Operand.__truediv__
+_Operand.__rtruediv__
+_Operand.__mod__
+_Operand.__rmod__
+_Operand.__pow__
+_Operand.__rpow__
+_Operand.__invert__
+_Operand.__and__
+_Operand.__rand__
+_Operand.__or__
+_Operand.__ror__
+_Operand.__xor__
+_Operand.__rxor__
+_Operand.__lshift__
+_Operand.__rshift__
+_Operand.__eq__
+_Operand.__ne__
+_Operand.__lt__
+_Operand.__le__
+_Operand.__gt__
+_Operand.__ge__
+
+[PIL._deprecate]
+deprecate: pass
+
+[random]
+# Seeds are whole numbers, and nothing saves the state.
+Random.seed: super().seed(a); self.gauss_next = None
+Random.getstate
+Random.setstate
+Random.__init_subclass__
+Random._randbelow_without_getrandbits
+
+[collections]
+# Counters are only filled and read.
+Counter.__missing__
+Counter.__delitem__
+Counter.__eq__
+Counter.__ne__
+Counter.__le__
+Counter.__lt__
+Counter.__ge__
+Counter.__gt__
+Counter.__add__
+Counter.__sub__
+Counter.__or__
+Counter.__and__
+Counter.__pos__
+Counter.__neg__
+Counter.__iadd__
+Counter.__isub__
+Counter.__ior__
+Counter.__iand__
+Counter._keep_positive
+Counter.copy
+Counter.fromkeys
+
+# Dataclasses that nothing compares or uses as keys.
+
+[gh_space_shooter.game.svg_timeline]
+SvgTimelineFrame.__eq__
+SvgTimelineFrame.__hash__
+
+[gh_space_shooter.game.render_context]
+RenderContext.__eq__
+
+[gh_space_shooter.output]
+OutputFormatSpec.__eq__
+OutputFormatSpec.__hash__
+
+[gh_space_shooter.output._svg_timeline_encoder]
+_Timeline.__eq__
+_Flight.__eq__
+_Blast.__eq__
+
+# Files are written by the browser, not by Python.
+
+[gh_space_shooter.output.base]
+OutputProvider.write
