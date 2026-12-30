@@ -96,11 +96,14 @@ def motion_at(element: ET.Element, now: float, loop: float) -> tuple[float, floa
 def _along(path: str, progress: float) -> tuple[float, float]:
     segments: list[tuple[float, float, float, float]] = []
     x = y = 0.0
-    for command, arguments in re.findall(r"([MVvHh])([^MVvHh]*)", path):
+    for command, arguments in re.findall(r"([MmVvHh])([^MmVvHh]*)", path):
         values = numbers(arguments)
         nx, ny = x, y
         if command == "M":
             x, y = values
+            continue
+        if command == "m":
+            x, y = x + values[0], y + values[1]
             continue
         if command == "V":
             ny = values[0]

@@ -83,6 +83,13 @@ class Decoded:
         self.explosions = [
             path for g in groups if g.get("stroke-linecap") for path in g.findall(f"{SVG}path")
         ]
+        # Bursts lasting a frame: one group per shape, moved by its own path.
+        self.flashes = [
+            flash
+            for g in groups
+            if g.get("stroke-linecap")
+            for flash in g.findall(f"{SVG}g/{SVG}g")
+        ]
         self.enemies = [
             (g, path)
             for g in groups
@@ -133,6 +140,15 @@ class Decoded:
                 found.extend((stroke, width, x, y, 1.1) for x, y in points)
             else:
                 found.extend((stroke, width, x, y, 0.0) for x, y in points)
+        height = float(self.root.get("height"))
+        for flash in self.flashes:
+            path = flash.find(f"{SVG}path")
+            _, shift = motion_at(flash, now, self.loop) or (0.0, 0.0)
+            found.extend(
+                (path.get("stroke"), int(path.get("stroke-width")), x, y + shift, 0.0)
+                for x, y in dots(path.get("d"))
+                if -10 < y + shift < height + 10
+            )
         return found
 
 

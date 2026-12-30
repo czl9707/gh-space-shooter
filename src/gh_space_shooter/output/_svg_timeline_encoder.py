@@ -69,11 +69,16 @@ _EXPLOSION_UNITS = 4
 _ENEMY_WAVE_SIZE = 16
 _SHOTS_PER_PATH = 16
 
-# Reduces the vertical travel that stands for waiting to a fraction of a pixel.
-_SHIP_WAIT_SHRINK = 100000
+# Reduces the travel that stands for waiting to a fraction of a pixel.
+_TIME_SHRINK = 100000
 
 # Passes of one star from which naming their common text pays off.
 _MIN_SHARED_PASSES = 6
+
+# Flashes are stacked in cells taller than the canvas, so that at most one shows.
+_CELL = 250
+_FLASHES_PER_PATH = 32
+_FLASH_STEP = f"m0 {_CELL}h1m0 {_CELL}h"
 
 _CLOCK = "m.begin"
 # Chromium ignores animations of ``fill`` to ``none``.
@@ -96,6 +101,10 @@ class _Blast:
     start: int
     state: ExplosionFrameState
     progress: list[float]
+
+
+# (first frame, frame after the last, particle positions)
+_Flash = tuple[int, int, list[tuple[int, int]]]
 
 
 @dataclass
@@ -129,6 +138,7 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
         "m": f"{_CLOCK}+",
         "w": "M0-99v-",
         "p": "v-.5V",
+        "f": _FLASH_STEP,
         "z": _tl_enemy_outline(context),
     }
     body.extend(_tl_star_elements(frames, context, frame_duration, entities))
@@ -513,11 +523,12 @@ def _tl_explosion_elements(
         profiles.setdefault(tuple(round(p, 4) for p in blast.progress), []).append(blast)
 
     moving: list[str] = []
-    phases: dict[float, list[tuple[int, int, str]]] = {}
+    phases: dict[float, list[_Flash]] = {}
     for profile, members in profiles.items():
         distinct = len(set(profile))
+        dots = sum(len(blast.state.particle_angles) for blast in members)
         # Bytes: a moving slot has fixed markup, exact pixels cost per phase.
-        if distinct > 1 and 450 + 85 * len(members) < 64 * distinct * len(members):
+        if distinct > 1 and 450 + 85 * len(members) < 8 * dots * distinct:
             moving.extend(_tl_moving_blasts(profile, members, context, frame_count, frame_duration))
             continue
         for blast in members:
@@ -533,7 +544,8 @@ def _tl_explosion_elements(
     # it. Long bursts are the ones worth a moving slot.
     return [
         f'<g transform="translate({_tl_num(_TIE_SHIFT)} {_tl_num(_TIE_SHIFT)})" '
-        f'stroke-linecap="square">{"".join(exact + moving)}</g>'
+        f'stroke-linecap="square"><g transform="scale({1 / _TIME_SHRINK:g} 1)">'
+        f'{"".join(exact)}</g>{"".join(moving)}</g>'
     ]
 
 
@@ -546,7 +558,7 @@ def _tl_add_exact_phases(
     blast: _Blast,
     profile: tuple[float, ...],
     context: RenderContext,
-    phases: dict[float, list[tuple[int, int, str]]],
+    phases: dict[float, list[_Flash]],
 ) -> None:
     center_x, center_y = _tl_blast_center(blast.state, context)
     start = 0
@@ -555,53 +567,64 @@ def _tl_add_exact_phases(
         while end < len(profile) and profile[end] == profile[start]:
             end += 1
         distance = blast.progress[start] * blast.state.max_radius
-        dots = _tl_dots(
+        dots = [
             (
                 int(center_x + distance * math.cos(angle)),
                 int(center_y + distance * math.sin(angle)),
             )
             for angle in sorted(blast.state.particle_angles)
-        )
+        ]
         phases.setdefault(profile[start], []).append((blast.start + start, blast.start + end, dots))
         start = end
 
 
 def _tl_exact_blasts(
     progress: float,
-    spans: list[tuple[int, int, str]],
+    spans: list[_Flash],
     context: RenderContext,
     frame_duration: int,
 ) -> str:
-    """Draw every explosion that shares one phase as a single flashing path.
+    """Flash every explosion that shares one phase.
 
-    The path is replaced while nothing is visible, which leaves plenty of room
-    for short key times, and then flashes for one frame per start time.
+    All flashes are drawn in one static shape, stacked in cells above the
+    canvas. A motion path steps through them: even cells are empty, odd ones
+    hold a flash, and horizontal travel, shrunk to nothing by the surrounding
+    group, stands for time. Each flash is thereby timed by a single number.
     """
     color, stroke_width = _tl_explosion_stroke(progress, context)
-    active: dict[int, list[str]] = {}
+    active: dict[int, list[tuple[int, int]]] = {}
     for start, end, dots in spans:
         for frame in range(start, end):
-            active.setdefault(frame, []).append(dots)
-    flashes = sorted(active)
+            active.setdefault(frame, []).extend(dots)
+    shows: list[_Flash] = []
+    for frame in sorted(active):
+        if shows and shows[-1][1:] == (frame, active[frame]):
+            shows[-1] = (shows[-1][0], frame + 1, active[frame])
+        else:
+            shows.append((frame, frame + 1, active[frame]))
 
-    frames, earliest, values = [0], [0], ["".join(active[flashes[0]])]
-    for previous, frame in zip(flashes, flashes[1:]):
-        value = "".join(active[frame])
-        if value != values[-1]:
-            frames.append(frame)
-            earliest.append(previous + 1)
-            values.append(value)
-    track = (
-        _tl_discrete_track("d", frames, values, frame_duration, earliest)
-        if len(values) > 1
-        else ""
-    )
-    return (
-        f'<path d="{values[0]}" stroke-width="{stroke_width}">{track}'
-        f'<set attributeName="stroke" to="{color}" '
-        f'begin="{_tl_begin_list(flashes, frame_duration)}" '
-        f'dur="{_tl_seconds(1, frame_duration)}"/></path>'
-    )
+    elements: list[str] = []
+    for index in range(0, len(shows), _FLASHES_PER_PATH):
+        chunk = shows[index : index + _FLASHES_PER_PATH]
+        first, last = chunk[0][0], chunk[-1][1]
+        # Jump a little early so that no flash starts a frame late.
+        path = [f"M0 {_CELL}h{_tl_num(chunk[0][1] - first - _FRAME_LEAD)}"]
+        for (_, hidden, _), (start, end, _) in zip(chunk, chunk[1:]):
+            path.append(f"m0 {_CELL}h{start - hidden}m0 {_CELL}h{end - start}")
+        path.append(f"h{_tl_num(_FRAME_LEAD)}")
+        shape = _tl_dots(
+            (x, y - (2 * cell + 1) * _CELL)
+            for cell, (_, _, dots) in enumerate(chunk)
+            for x, y in dots
+        )
+        elements.append(
+            f'<g><animateMotion path="{"".join(path).replace(_FLASH_STEP, "&f;")}" '
+            f'begin="{_tl_begin_list([first], frame_duration)}" '
+            f'dur="{_tl_seconds(last - first, frame_duration)}"/>'
+            f'<path d="{shape}" transform="scale({_TIME_SHRINK} 1)" '
+            f'stroke="{color}" stroke-width="{stroke_width}"/></g>'
+        )
+    return "".join(elements)
 
 
 def _tl_snapped_offset(center: float, offset: float, phases: Sequence[float]) -> int:
@@ -841,9 +864,9 @@ def _tl_ship_element(xs: list[float], context: RenderContext, frame_duration: in
     if motion:
         step = context.cell_size + context.cell_spacing
         return (
-            f'<g transform="matrix({step} 0 0 {1 / _SHIP_WAIT_SHRINK:.0e} '
+            f'<g transform="matrix({step} 0 0 {1 / _TIME_SHRINK:.0e} '
             f'{_tl_num(round(left + _FLOOR_SHIFT, 2))} {_tl_num(y)})">'
-            f'<g transform="scale({_tl_num(1 / step)} {_SHIP_WAIT_SHRINK})">'
+            f'<g transform="scale({_tl_num(1 / step)} {_TIME_SHRINK})">'
             f"{motion}{shapes}</g></g>"
         )
     centers = [
