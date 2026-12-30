@@ -599,10 +599,15 @@ def _tl_add_exact_phases(
                 int(center_x + distance * math.cos(angle)),
                 int(center_y + distance * math.sin(angle)),
             )
-            for angle in sorted(blast.state.particle_angles)
+            for angle in blast.state.particle_angles
         ]
         phases.setdefault(profile[start], []).append((blast.start + start, blast.start + end, dots))
         start = end
+
+
+def _tl_upwards(dot: tuple[int, int]) -> tuple[int, int]:
+    """Sort key under which every step upwards starts with a minus sign."""
+    return -dot[1], dot[0]
 
 
 def _tl_exact_blasts(
@@ -642,7 +647,7 @@ def _tl_exact_blasts(
         shape = _tl_dots(
             (x, y - (2 * cell + 1) * _CELL)
             for cell, (_, _, dots) in enumerate(chunk)
-            for x, y in dots
+            for x, y in sorted(dots, key=_tl_upwards)
         )
         elements.append(
             f'<g><animateMotion path="{"".join(path).replace(_FLASH_STEP, "&f;")}" '
@@ -701,12 +706,15 @@ def _tl_moving_blasts(
     def shape(blast: _Blast) -> str:
         x, y = _tl_blast_center(blast.state, context)
         radius = blast.state.max_radius
+        # Particles look alike, so any order will do; sorted ones compress better.
         return _tl_dots(
-            (
-                _tl_snapped_offset(x, radius * math.cos(angle), phases_seen),
-                _tl_snapped_offset(y, radius * math.sin(angle), phases_seen),
+            sorted(
+                (
+                    _tl_snapped_offset(x, radius * math.cos(angle), phases_seen),
+                    _tl_snapped_offset(y, radius * math.sin(angle), phases_seen),
+                )
+                for angle in blast.state.particle_angles
             )
-            for angle in sorted(blast.state.particle_angles)
         )
 
     elements: list[str] = []
