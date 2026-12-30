@@ -50,8 +50,8 @@ class WebpDataUrlOutputProvider(OutputProvider[Image.Image]):
                 append_images=frame_list[1:],
                 duration=frame_duration,
                 loop=0,
-                lossless=True,
-                quality=100,
+                lossless=False,
+                quality=85,
                 method=4,
             )
 

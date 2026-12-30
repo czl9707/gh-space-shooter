@@ -12,4 +12,4 @@ class GifOutputProvider(PillowSequenceOutputProvider):
 
     @property
     def save_options(self) -> dict[str, object]:
-        return {"optimize": False}
+        return {"optimize": True}
