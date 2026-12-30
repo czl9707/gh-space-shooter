@@ -124,7 +124,7 @@ def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration:
         "</rect>"
     ]
     # Fragments referred to from inside attribute values; unused ones are dropped.
-    entities = {"m": f"{_CLOCK}+", "w": "M0-99v-", "z": _tl_enemy_outline(context)}
+    entities = {"m": f"{_CLOCK}+", "w": "M0-99v-", "z": _tl_enemy_outline(context), "o1": "h1v1h-1z", "o2": "h2v2h-2z"}
     body.extend(_tl_star_elements(frames, context, frame_duration, entities))
     body.extend(_tl_enemy_elements(timeline.enemies, context, count, frame_duration))
     body.extend(_tl_explosion_elements(timeline.blasts, context, count, frame_duration))
@@ -221,25 +221,35 @@ def _tl_star_elements(
     columns = zip(*(frame.star_xs for frame in frames))
     rows = zip(*(frame.star_ys for frame in frames))
     for template, xs, ys in zip(templates, columns, rows):
+        size = template.size
         level = max(0, min(255, int(255 * template.brightness)))
-        shape = (
-            f'd="M0 0h{template.size}v{template.size}h-{template.size}z" '
-            f'fill="{_tl_hex((level, level, level))}"'
-        )
+        fill = f'fill="{_tl_hex((level, level, level))}"'
+        dot = f"h{size}v{size}h-{size}z"
         if xs.count(xs[0]) == len(xs) and ys.count(ys[0]) == len(ys):
             position = _tl_star_position(xs[0], ys[0], context)
-            elements.append(f'<path {shape} transform="translate({position})"/>')
+            elements.append(f'<path d="M{position}{dot}" {fill}/>')
             continue
-        motion = _tl_star_cycle(xs, ys, context, frame_duration, shared) or _tl_star_samples(
-            xs, ys, context, frame_duration
-        )
-        elements.append(f"<path {shape}>{motion}</path>")
+        # Dots are followed by another move in every shared path.
+        reference = f"&o{size};"
+        entities[reference[1:-1]] = f"{dot}m"
+        cycle = _tl_star_cycle(xs, ys, context, frame_duration, reference, shared)
+        if cycle:
+            path, motion = cycle
+        else:
+            path = f"M0 0{dot}"
+            motion = _tl_star_samples(xs, ys, context, frame_duration)
+        elements.append(f'<path d="{path}" {fill}>{motion}</path>')
     if not elements:
         return []
     entities.update((reference[1:-1], text) for text, reference in shared.items())
-    # Path coordinates start at the row where stars reappear.
+    # Path coordinates start at the row where stars reappear. Dots waiting above
+    # that row are covered with background.
     top = _tl_num(round(context.get_cell_position(0, _STAR_TOP)[1] + _STAR_SHIFT, 2))
-    return [f'<g transform="translate(0 {top})">{"".join(elements)}</g>']
+    cover = f'fill="{_tl_hex(context.background_color)}"'
+    return [
+        f'<g transform="translate(0 {top})">{"".join(elements)}'
+        f'<path d="M0-{top}H{frames[0].width}V0H0" {cover}/></g>'
+    ]
 
 
 def _tl_star_position(x: float, y: float, context: RenderContext) -> str:
@@ -253,14 +263,17 @@ def _tl_star_cycle(
     ys: Sequence[float],
     context: RenderContext,
     frame_duration: int,
+    dot: str,
     shared: dict[str, str],
-) -> str:
-    """Describe a falling star as one path travelled at constant speed.
+) -> tuple[str, str] | None:
+    """Describe a falling star as a tall column of dots that slides down once.
 
-    Each pass is a vertical line; jumping back to the top costs neither length
-    nor time. A final pass ends where the star started, so the cycle repeats
-    without a visible seam. Returns "" when the samples are not such a motion.
-    ``shared`` maps text shared between paths to its entity reference.
+    Each pass has its own dot, one screen above the previous one, so only one
+    dot is on the canvas at a time and the browser animates a single straight
+    line. Following one path from pass to pass instead would make it measure
+    the whole path on every update. Returns the shape and its motion, or None
+    when the samples are not such a fall. ``shared`` maps text shared between
+    shapes to its entity reference.
     """
     # The game holds its final state for a few frames. Stars drift through that
     # hold just as they drift across the loop.
@@ -272,10 +285,10 @@ def _tl_star_cycle(
     falls = [move for move in moves if move > 0]
     wraps = [index for index, move in enumerate(moves, 1) if move <= 0]
     if not falls or max(falls) - min(falls) > 1e-6:
-        return ""
+        return None
     passes = [0, *wraps, count]
     if any(xs[a:b].count(xs[a]) != b - a for a, b in zip(passes, passes[1:])):
-        return ""
+        return None
 
     step = context.cell_size + context.cell_spacing
     speed = falls[0] * step
@@ -288,31 +301,38 @@ def _tl_star_cycle(
         or (wraps and count - wraps[-1] > period)
         or y0 < 0
     ):
-        return ""
+        return None
 
     first_frames = wraps[0] if wraps else max(count, math.floor((bottom - y0) / speed) + 1)
     # Derive the speed from the rounded pass length so that every full pass
     # takes exactly ``period`` frames and errors do not accumulate.
     end = round(period * speed, 1)
     pace = end / period
-    start = round(y0, 1)
-    # End a hair early so that a sampled wrap frame is already back at the top.
-    first_end = round(start + first_frames * pace - _STAR_LEAD, 2)
+    first_end = round(y0 + first_frames * pace, 1)
+    # The first pass is joined midway. Being a hair ahead puts a star that is
+    # sampled at its exact wrap frame back at the top.
+    head_start = (first_end + _STAR_LEAD) / pace - first_frames
 
     columns = [math.floor(context.padding + xs[index] * step) for index in (0, *wraps)]
-    path = f"M{columns[0]} {_tl_num(start)}V{_tl_num(first_end)}"
-    if wraps:
+    offsets = [b - a for a, b in zip(columns, columns[1:])]
+    path = f"M{columns[0]} 0{dot}"
+    if offsets:
+        path += f"{offsets[0]}{_tl_num(-first_end)}{dot}"
         # The text between two columns is the same for every pass.
-        between = f" 0V{_tl_num(end)}M"
-        if len(wraps) >= _MIN_SHARED_PASSES:
+        between = f"{_tl_num(-end)}{dot}"
+        if len(offsets) >= _MIN_SHARED_PASSES:
             between = shared.setdefault(between, f"&s{_to_compact_name(len(shared))};")
-        path += f"M{between.join(map(str, columns[1:]))} 0V{_tl_num(end)}"
-    if start > 0:
-        path += f"M{columns[0]} 0V{_tl_num(start)}"
+        path += "".join(f"{offset}{between}" for offset in offsets[1:])
+    # Whole seconds are short to write. They keep the star away for less than a
+    # second before its cycle starts over.
     length = first_end + len(wraps) * end
+    seconds = math.ceil(length / pace * frame_duration / 1000)
+    distance = _tl_num(round(seconds * 1000 / frame_duration * pace, 2))
     return (
-        f'<animateMotion path="{path}" '
-        f'dur="{_tl_seconds(length / pace, frame_duration)}" repeatCount="indefinite"/>'
+        f"{path}0 0",
+        f'<animateMotion to="0,{distance}" '
+        f'begin="{_tl_num(round(-head_start * frame_duration / 1000, 4))}" '
+        f'dur="{seconds}" repeatCount="indefinite"/>',
     )
 
 

@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Mapping
+import itertools
 import re
 
 from ._svg_shared import _to_compact_name
@@ -9,6 +10,7 @@ from ._svg_shared import _to_compact_name
 
 _XML_ATTR_VALUE_RE = re.compile(r'="([^"]+)"')
 _XML_PREDEFINED_ENTITIES = {"lt", "gt", "amp", "apos", "quot"}
+_ENTITY_RE = re.compile(r"&(\w+);")
 
 
 def _tl_entity_minify(svg_markup: str, entities: Mapping[str, str] | None = None) -> str:
@@ -49,6 +51,16 @@ def _tl_entity_minify(svg_markup: str, entities: Mapping[str, str] | None = None
             definitions = f'<!ENTITY {name} "{value}">{definitions}'
     if not definitions:
         return svg_markup
+
+    # The most used entities get the shortest names.
+    uses = Counter(_ENTITY_RE.findall(definitions + minified))
+    names = (_to_compact_name(index) for index in itertools.count())
+    renamed = {name: next(names) for name, _ in uses.most_common()}
+    minified = _ENTITY_RE.sub(lambda match: f"&{renamed[match[1]]};", minified)
+    definitions = _ENTITY_RE.sub(lambda match: f"&{renamed[match[1]]};", definitions)
+    definitions = re.sub(
+        r"<!ENTITY (\w+)", lambda match: f"<!ENTITY {renamed[match[1]]}", definitions
+    )
 
     declaration = re.match(r"<\?xml[^>]+\?>", minified)
     split = declaration.end() if declaration else 0

@@ -84,7 +84,12 @@ def motion_at(element: ET.Element, now: float, loop: float) -> tuple[float, floa
     for motion in element.findall(f"{SVG}animateMotion"):
         progress = _local_time(motion, now, loop)
         if progress is not None:
-            position = _along(motion.get("path", ""), progress)
+            target = motion.get("to")
+            if target is not None:
+                x, y = numbers(target)
+                position = x * progress, y * progress
+            else:
+                position = _along(motion.get("path", ""), progress)
     return position
 
 
@@ -121,6 +126,17 @@ def dots(path: str) -> list[tuple[float, float]]:
     """Points of a path made of ``Mx yz`` and ``mx yz`` dots."""
     points: list[tuple[float, float]] = []
     for command, arguments in re.findall(r"([Mm])([^Mmz]*)z", path):
+        x, y = numbers(arguments)
+        if command == "m":
+            x, y = points[-1][0] + x, points[-1][1] + y
+        points.append((x, y))
+    return points
+
+
+def star_dots(path: str) -> list[tuple[float, float]]:
+    """Top left corners of the squares in a path."""
+    points: list[tuple[float, float]] = []
+    for command, arguments in re.findall(r"([Mm])([^Mmhvz]*)h", path):
         x, y = numbers(arguments)
         if command == "m":
             x, y = points[-1][0] + x, points[-1][1] + y

@@ -16,7 +16,7 @@ from gh_space_shooter.game.svg_timeline import (
 from gh_space_shooter.output import SvgOutputProvider
 from gh_space_shooter.output._svg_shared import _tl_hex
 
-from smil import SVG, dots, motion_at, numbers, parse, value_at
+from smil import SVG, dots, motion_at, numbers, parse, star_dots, value_at
 
 CONTEXT = RenderContext.darkmode()
 STEP = CONTEXT.cell_size + CONTEXT.cell_spacing
@@ -70,8 +70,9 @@ class Decoded:
         self.stars = []
         if frames[0].star_templates:
             star_group = groups.pop(0)
-            self.star_top = numbers(star_group.get("transform"))[1] + 0.49
-            self.stars = star_group.findall(f"{SVG}path")
+            self.star_top = numbers(star_group.get("transform"))[1] + 0.52
+            # The last path hides dots that wait above the top row.
+            *self.stars, self.star_cover = star_group.findall(f"{SVG}path")
         # Bullets fly in a group whose unit is the distance per frame, upwards.
         self.bullets, self.bullet_matrix = [], None
         for group in [group for group in groups if group.find(f"{SVG}use") is not None]:
@@ -213,29 +214,49 @@ def test_explosions_match_every_frame(game):
             ), (index, w, x, y, expected)
 
 
+def _visible_star_dots(game, path, now):
+    """Dots of one star between the covered strip and the canvas bottom."""
+    height = float(game.root.get("height"))
+    shift = motion_at(path, now, game.loop) or (0.0, 0.0)
+    placed = [(x + shift[0], y + shift[1]) for x, y in star_dots(path.get("d"))]
+    # A dot counts once the centre of its first pixel is past the cover.
+    return [(x, y) for x, y in placed if y > -0.5 and game.star_top + y < height]
+
+
 def test_stars_match_until_the_final_hold(game):
+    height = float(game.root.get("height"))
     moving = len(game.frames)
     while moving > 1 and game.frames[moving - 1].star_ys == game.frames[moving - 2].star_ys:
         moving -= 1
     for index in range(0, moving, 3):
         frame = game.frames[index]
         for path, x, y in zip(game.stars, frame.star_xs, frame.star_ys, strict=True):
-            position = motion_at(path, game.time(index), game.loop)
-            if position is None:
-                position = tuple(numbers(path.get("transform")))
-            assert position[0] == math.floor(_px(x))
-            assert game.star_top + position[1] == pytest.approx(_px(y), abs=0.2), index
+            visible = _visible_star_dots(game, path, game.time(index))
+            if _px(y) > height - 0.2:
+                assert all(game.star_top + top > height - 0.4 for _, top in visible)
+                continue
+            assert len(visible) == 1, index
+            assert visible[0][0] == math.floor(_px(x))
+            assert game.star_top + visible[0][1] == pytest.approx(_px(y), abs=0.2), index
 
 
-def test_star_cycles_close_without_a_jump(game):
+def test_dots_waiting_above_the_top_row_are_covered(game):
+    top = game.star_top - 0.52
+    assert numbers(game.star_cover.get("d")) == [0, -top, float(game.root.get("width")), 0, 0]
+    assert game.star_cover.get("fill") == game.root.find(f".//{SVG}rect").get("fill")
+
+
+def test_stars_leave_the_canvas_before_their_cycle_restarts(game):
+    """The restart is then invisible: nothing jumps in the middle of the sky."""
     for path in game.stars:
         motion = path.find(f"{SVG}animateMotion")
         if motion is None:
             continue
-        period = float(motion.get("dur"))
-        start = motion_at(path, 0.0, game.loop)
-        end = motion_at(path, period - 1e-6, game.loop)
-        assert end == pytest.approx(start, abs=0.02)
+        restart = float(motion.get("dur")) + float(motion.get("begin"))
+        assert _visible_star_dots(game, path, restart - 1e-6) == []
+        after = _visible_star_dots(game, path, restart + 1e-6)
+        assert [x for x, _ in after] == [star_dots(path.get("d"))[0][0]]
+        assert after[0][1] == pytest.approx(0, abs=0.01)
 
 
 def _frame(index, **changes):
