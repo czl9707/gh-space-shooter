@@ -252,6 +252,27 @@ def test_scaled_up_shapes_fit_the_bounds_of_every_browser(game):
             assert scale_y * 20 < limit
 
 
+def test_start_lists_fit_what_firefox_remembers():
+    """Firefox keeps 100 start times per animation and drops the earliest."""
+    game = Decoded(*_game(RandomStrategy(), density=0.95))
+    longest = max(len(element.get("begin", "").split(";")) for element in game.root.iter())
+    # Long enough to show that the limit was needed.
+    assert 80 < longest <= 100
+
+
+def test_bursts_never_scale_to_zero(game):
+    """Firefox paints nothing at zero, not even strokes that keep their width."""
+    for element in game.root.iter(f"{SVG}animateTransform"):
+        if element.get("type") == "scale":
+            assert min(map(float, element.get("values").split(";"))) > 0
+
+
+def test_watermark_width_does_not_depend_on_the_font(game):
+    for text in game.root.iter(f"{SVG}text"):
+        right = float(text.get("x")) + float(text.get("textLength"))
+        assert right <= float(game.root.get("width"))
+
+
 def test_stars_match_until_the_final_hold(game):
     moving = len(game.frames)
     while moving > 1 and game.frames[moving - 1].star_ys == game.frames[moving - 2].star_ys:

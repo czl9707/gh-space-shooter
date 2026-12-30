@@ -69,6 +69,9 @@ _EXPLOSION_UNITS = 4
 # for less work per repaint.
 _ENEMY_WAVE_SIZE = 16
 _SHOTS_PER_PATH = 16
+# Firefox remembers 100 start times per animation and forgets the earliest ones,
+# so longer lists would lose their first bursts.
+_BLASTS_PER_PATH = 90
 
 # Reduce the travel that stands for waiting to a fraction of a pixel. Shapes are
 # scaled up by as much, and Firefox and Safari keep 32-bit bounds in 1/60 and 1/64
@@ -697,10 +700,18 @@ def _tl_moving_blasts(
 
     step = context.cell_size + context.cell_spacing
     elements: list[str] = []
-    for slot in _tl_pack_intervals(members, lambda blast: (blast.start, blast.start + length)):
+    slots = [
+        slot[index : index + _BLASTS_PER_PATH]
+        for slot in _tl_pack_intervals(members, lambda blast: (blast.start, blast.start + length))
+        for index in range(0, len(slot), _BLASTS_PER_PATH)
+    ]
+    for slot in slots:
         held = slot[-1].start + length >= frame_count
         last = profile[-1] if held else min(1.0, profile[-1] + steps[-1])
-        scales = ";".join(_tl_num(round(p / _EXPLOSION_UNITS / step, 6)) for p in (*profile, last))
+        # Firefox draws nothing at a scale of exactly zero.
+        scales = ";".join(
+            _tl_num(max(1e-6, round(p / _EXPLOSION_UNITS / step, 6))) for p in (*profile, last)
+        )
         begin = _tl_begin_list((blast.start for blast in slot), frame_duration)
         shapes = [shape(blast) for blast in slot]
         centers = [
@@ -1021,8 +1032,10 @@ def _tl_watermark_element(width: int, height: int) -> str:
     left, top, right, bottom = font.getbbox(WATERMARK_TEXT)
     x = width - (right - left) - 5 + left
     y = height - (bottom - top) - 5 + top
+    # Pinning the length keeps wider fallback fonts inside the canvas.
     return (
-        f'<text x="{_tl_num(x)}" y="{_tl_num(y)}" dominant-baseline="text-before-edge" '
+        f'<text x="{_tl_num(x)}" y="{_tl_num(y)}" textLength="{_tl_num(right - left)}" '
+        f'lengthAdjust="spacingAndGlyphs" dominant-baseline="text-before-edge" '
         f'font-family="Aileron, sans-serif" font-size="10px" fill="#646464" '
         f'fill-opacity="{_tl_num(128 / 255)}">{WATERMARK_TEXT}</text>'
     )
