@@ -107,13 +107,26 @@ def _enemy_states(
     # other enemy can keep its previous state.
     known = previous.enemies if previous is not None else ()
     enemies = game_state.enemies
-    if list(map(_enemy_health, enemies)) == list(map(_enemy_health, known)):
+    current = list(map(_enemy_health, enemies))
+    if current == list(map(_enemy_health, known)):
         return known
     if len(enemies) > len(known):
         return tuple(
             EnemyFrameState(id=enemy.enemy_id, x=enemy.x, y=enemy.y, health=enemy.health)
             for enemy in enemies
         )
+    # Nearly always a single enemy was hit, so try to change only that one.
+    index = 0
+    for state, enemy in zip(known, enemies):
+        if state.health != enemy.health or state.id != enemy.enemy_id:
+            break
+        index += 1
+    gone = index == len(enemies) or known[index].id != enemies[index].enemy_id
+    if len(enemies) == len(known) - gone:
+        kept = () if gone else (known[index]._replace(health=current[index]),)
+        states = known[:index] + kept + known[index + 1 :]
+        if list(map(_enemy_health, states)) == current:
+            return states
     healths = {enemy.enemy_id: enemy.health for enemy in enemies}
     return tuple(
         state if state.health == healths[state.id] else state._replace(health=healths[state.id])
