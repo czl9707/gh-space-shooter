@@ -1,178 +1,137 @@
-"""Timeline/object-based SVG encoder."""
+"""Timeline/object-based SVG encoder.
 
-from dataclasses import dataclass
+The encoder turns sampled frames back into the few formulas that produced them
+and writes each formula as one SMIL animation:
+
+* stars follow a closed ``animateMotion`` path at constant speed;
+* bullets and large explosions share a small set of motion profiles, each
+  triggered by a list of start times;
+* small explosions are exact pixel paths, switched on and off;
+* each enemy has one animation that sleeps until the first hit;
+* the ship only stores where each move starts and ends.
+
+Everything except the stars is chained to one clock animation (``m``) that
+restarts itself, so an animation is only active while it has something to do.
+Stars run on their own cycles and keep drifting when the game loops.
+"""
+
+from bisect import bisect_left
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import groupby
 import math
-from typing import Literal, TypeVar
 
 from PIL import Image, ImageDraw, ImageFont
 
-from ..constants import BULLET_TRAIL_SPACING, BULLET_TRAILING_LENGTH, SHIP_POSITION_Y
+from ..constants import (
+    BULLET_TRAIL_SPACING,
+    BULLET_TRAILING_LENGTH,
+    SHIP_POSITION_Y,
+)
 from ..game.render_context import RenderContext
 from ..game.renderer import WATERMARK_TEXT
-from ..game.svg_timeline import (
-    ExplosionFrameState,
-    StarTemplateState,
-    SvgTimelineFrame,
-)
+from ..game.svg_timeline import ExplosionFrameState, SvgTimelineFrame
 from ._svg_entity_minifier import _tl_entity_minify
 from ._svg_shared import _tl_hex, _tl_num, _to_compact_name
 from ._svg_tracks import (
-    _tl_build_object_slot_tracks,
-    _tl_compress_discrete_points,
-    _tl_compress_discrete_track,
-    _tl_compress_linear_scalar_track,
-    _tl_compress_points_with_forced,
-    _tl_compress_scalar_track,
-    _tl_has_distinct_values,
-    _tl_key_times_attr,
-    _tl_pad_local_track,
+    _tl_discrete_key_times,
+    _tl_linear_breakpoints,
+    _tl_linear_key_times,
+    _tl_pack_intervals,
+    _tl_ship_breakpoints,
 )
 
 
-_NameKey = TypeVar("_NameKey")
-_EnemyGroupingMode = Literal["column", "row"]
-_Point = tuple[float, float]
-_StarTrackSample = tuple[int, float, float, int, float]
+# Pillow truncates coordinates while browsers fill a pixel when its centre is
+# covered. Moving fractional geometry back by just under half a pixel makes
+# both pick the same pixels.
+_FLOOR_SHIFT = -0.49
+# Breaks ties for geometry whose edges land exactly on a pixel centre.
+_TIE_SHIFT = 0.01
+# Constant-speed paths run this many pixels early, so that a frame sampled at
+# its exact start is already past any jump due on that frame.
+_MOTION_LEAD = 0.03
+# Explosion shapes are written this many times larger than drawn, which gives
+# sub-pixel precision without decimal points.
+_EXPLOSION_UNITS = 10
+
+# Enemies hidden together, and shots per bullet path. Both trade a little markup
+# for less work per repaint.
+_ENEMY_WAVE_SIZE = 16
+_SHOTS_PER_PATH = 16
+
+_CLOCK = "m.begin"
+_HIDDEN_PATH = "M0 0"
+# Chromium ignores animations of ``fill`` to ``none``.
+_GONE = "#0000"
 
 
 @dataclass
-class _ExplosionTrackSamples:
-    path_values: list[str]
-    center_values: list[_Point]
-    progress_values: list[float]
-    stroke_width_values: list[float]
-    stroke_color_values: list[str]
-    opacity_values: list[float]
+class _Flight:
+    """One bullet: visible from frame ``start`` for ``len(ys)`` frames."""
+
+    start: int
+    x: float
+    ys: list[float]
 
 
 @dataclass
-class _EnemyTrackData:
-    enemies_by_id: dict[str, tuple[int, int]]
-    frame_times: list[int]
-    health_series_by_id: dict[str, list[int | None]]
+class _Blast:
+    """One explosion: visible from frame ``start`` for ``len(progress)`` frames."""
+
+    start: int
+    state: ExplosionFrameState
+    progress: list[float]
+
+
+@dataclass
+class _Timeline:
+    """Per-object tracks gathered in a single pass over the frames."""
+
+    ship_xs: list[float] = field(default_factory=list)
+    flights: list[_Flight] = field(default_factory=list)
+    blasts: list[_Blast] = field(default_factory=list)
+    # Cell -> [(frame, health)], with health 0 meaning the enemy is gone.
+    enemies: dict[tuple[int, int], list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def encode_svg_timeline_sequence(frames: list[SvgTimelineFrame], frame_duration: int) -> bytes:
-    """Encode timeline snapshots into a compact animated SVG.
-
-    Pipeline:
-    1. Build reusable symbol/paint palettes.
-    2. Build per-entity animation tracks (stars/enemies/explosions/bullets/ship).
-    3. Render row-grouped and column-grouped enemy variants.
-    4. Minify repeated XML attribute values and keep the smaller result.
-    """
-    return _tl_encode_svg_timeline_sequence_with_enemy_groupings(
-        frames,
-        frame_duration,
-        enemy_groupings=("column", "row"),
-    )
-
-
-def _tl_encode_svg_timeline_sequence_with_enemy_groupings(
-    frames: list[SvgTimelineFrame],
-    frame_duration: int,
-    enemy_groupings: tuple[_EnemyGroupingMode, ...],
-) -> bytes:
-    context = RenderContext.darkmode()
-    total_duration_ms = max(1, len(frames) * frame_duration)
-    width, height = _tl_resolve_timeline_dimensions(frames)
-
-    star_tracks, star_template_counts = _tl_collect_star_tracks_and_template_counts(
-        frames, context
-    )
-    star_defs, star_symbol_ids = _tl_star_template_defs_from_counts(star_template_counts)
-    enemy_track_data = _tl_collect_enemy_track_data(frames)
-    enemy_fill_color_counts = _tl_collect_enemy_fill_color_usage(enemy_track_data, context)
-    explosion_stroke_color_counts = _tl_collect_explosion_stroke_color_usage(
-        frames, context, total_duration_ms
-    )
-    enemy_fill_palette, explosion_stroke_palette = _tl_build_palette_class_maps(
-        enemy_fill_color_counts, explosion_stroke_color_counts
-    )
-    explosion_elements = _tl_explosion_elements(
-        frames, context, total_duration_ms, explosion_stroke_palette
-    )
-    star_elements = _tl_star_elements_from_tracks(star_tracks, total_duration_ms, star_symbol_ids)
-    bullet_elements = _tl_bullet_elements(frames, context, total_duration_ms)
-    ship_elements = _tl_ship_elements(frames, context, total_duration_ms)
-    palette_css = _tl_palette_style(enemy_fill_palette, explosion_stroke_palette)
-
-    best_minified: str | None = None
-    for grouping in enemy_groupings:
-        enemy_elements = _tl_enemy_elements(
-            enemy_track_data,
-            context,
-            total_duration_ms,
-            enemy_fill_palette,
-            grouping=grouping,
-        )
-        svg_markup = _tl_compose_svg_markup(
-            width=width,
-            height=height,
-            context=context,
-            palette_css=palette_css,
-            star_defs=star_defs,
-            star_elements=star_elements,
-            enemy_elements=enemy_elements,
-            explosion_elements=explosion_elements,
-            bullet_elements=bullet_elements,
-            ship_elements=ship_elements,
-            watermark=frames[0].watermark,
-        )
-        minified = _tl_entity_minify(svg_markup)
-        if best_minified is None or len(minified) < len(best_minified):
-            best_minified = minified
-
-    if best_minified is None:
+    """Encode timeline snapshots into a compact animated SVG."""
+    if not frames:
         return b""
-    return best_minified.encode("utf-8")
+    width, height = _tl_resolve_timeline_dimensions(frames)
+    context = RenderContext.darkmode()
+    timeline = _tl_collect_timeline(frames)
+    count = len(frames)
 
-
-def _tl_compose_svg_markup(
-    *,
-    width: int,
-    height: int,
-    context: RenderContext,
-    palette_css: str,
-    star_defs: list[str],
-    star_elements: list[str],
-    enemy_elements: list[str],
-    explosion_elements: list[str],
-    bullet_elements: list[str],
-    ship_elements: list[str],
-    watermark: bool,
-) -> str:
-    enemy_size = context.cell_size + 1
-    ship_fill = _tl_hex(context.ship_color)
-
-    parts: list[str] = [
-        '<?xml version="1.0"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">',
-        "<defs>",
-        *([f"<style>{palette_css}</style>"] if palette_css else []),
-        f'<g id="b">{"".join(_tl_bullet_shape_elements(context))}</g>',
-        f'<g id="s" shape-rendering="crispEdges" fill="{ship_fill}">'
-        f'{"".join(_tl_ship_symbol_elements(context))}</g>',
-        f'<rect id="e" width="{enemy_size}" height="{enemy_size}" rx="2"/>',
-        *star_defs,
-        "</defs>",
+    defs: list[str] = []
+    body: list[str] = [
+        f'<rect width="{width}" height="{height}" fill="{_tl_hex(context.background_color)}">'
+        f'<animate id="m" attributeName="x" begin="0;m.end" dur="{_tl_seconds(count, frame_duration)}"/>'
+        "</rect>"
     ]
+    body.extend(_tl_star_elements(frames, context, frame_duration))
+    body.extend(_tl_enemy_elements(timeline.enemies, context, count, frame_duration))
+    body.extend(_tl_explosion_elements(timeline.blasts, context, count, frame_duration))
+    if timeline.flights:
+        defs.append(f'<g id="b">{_tl_bullet_symbol(context)}</g>')
+        body.extend(_tl_bullet_elements(timeline.flights, context, count, frame_duration))
+    body.append(_tl_ship_element(timeline.ship_xs, context, frame_duration))
 
-    parts.append('<g shape-rendering="crispEdges">')
-    parts.append(
-        f'<rect width="{width}" height="{height}" fill="{_tl_hex(context.background_color)}"/>'
+    markup = "".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">',
+            f"<defs>{''.join(defs)}</defs>" if defs else "",
+            '<g shape-rendering="crispEdges">',
+            *body,
+            "</g>",
+            _tl_watermark_element(width, height) if frames[0].watermark else "",
+            "</svg>",
+        ]
     )
-    parts.extend(star_elements)
-    parts.extend(enemy_elements)
-    parts.extend(explosion_elements)
-    parts.extend(bullet_elements)
-    parts.extend(ship_elements)
-    parts.append("</g>")
-
-    if watermark:
-        parts.append(_tl_watermark_element(width, height))
-    parts.append("</svg>")
-    return "".join(parts)
+    entities = {"m": f"{_CLOCK}+", "z": _tl_enemy_outline(context)}
+    return _tl_entity_minify(markup, entities).encode("utf-8")
 
 
 def _tl_resolve_timeline_dimensions(frames: list[SvgTimelineFrame]) -> tuple[int, int]:
@@ -184,499 +143,277 @@ def _tl_resolve_timeline_dimensions(frames: list[SvgTimelineFrame]) -> tuple[int
     return width, height
 
 
+def _tl_collect_timeline(frames: list[SvgTimelineFrame]) -> _Timeline:
+    timeline = _Timeline(ship_xs=[frame.ship_x for frame in frames])
+    flights: dict[int, _Flight] = {}
+    blasts: dict[int, _Blast] = {}
+    healths: dict[tuple[int, int], int] = {}
+    previous_enemies: object = None
+
+    for index, frame in enumerate(frames):
+        for bullet in frame.bullets:
+            flight = flights.get(bullet.id)
+            if flight is None:
+                flights[bullet.id] = _Flight(index, bullet.x, [bullet.y])
+            else:
+                flight.ys.append(bullet.y)
+
+        for explosion in frame.explosions:
+            progress = _tl_explosion_progress(explosion)
+            blast = blasts.get(explosion.id)
+            if blast is None:
+                blasts[explosion.id] = _Blast(index, explosion, [progress])
+            else:
+                blast.progress.append(progress)
+
+        # Snapshots share the enemy tuple until something is hit.
+        if frame.enemies is previous_enemies:
+            continue
+        previous_enemies = frame.enemies
+        current = {(enemy.x, enemy.y): enemy.health for enemy in frame.enemies}
+        for cell in healths.keys() | current.keys():
+            health = current.get(cell, 0)
+            if health != healths.get(cell, 0):
+                timeline.enemies.setdefault(cell, [] if index == 0 else [(0, 0)]).append(
+                    (index, health)
+                )
+        healths = current
+
+    timeline.flights = list(flights.values())
+    timeline.blasts = list(blasts.values())
+    return timeline
+
+
+def _tl_seconds(frame_count: float, frame_duration: int) -> str:
+    return _tl_num(round(frame_count * frame_duration / 1000, 6))
+
+
+def _tl_begin_list(starts: Iterable[int], frame_duration: int) -> str:
+    return ";".join(
+        f"&m;{_tl_seconds(start, frame_duration)}" if start else _CLOCK for start in starts
+    )
+
+
+# Stars
+
+
 def _tl_star_elements(
-    frames: list[SvgTimelineFrame],
-    context: RenderContext,
-    total_duration_ms: int,
-    star_symbol_ids: dict[tuple[int, str], str],
+    frames: list[SvgTimelineFrame], context: RenderContext, frame_duration: int
 ) -> list[str]:
-    if not frames:
-        return []
+    templates = frames[0].star_templates
+    if any(len(frame.stars) != len(templates) for frame in frames):
+        raise ValueError("SVG star position count changed between frames")
 
-    star_tracks = _tl_collect_star_tracks(frames, context)
-    return _tl_star_elements_from_tracks(star_tracks, total_duration_ms, star_symbol_ids)
-
-
-def _tl_star_elements_from_tracks(
-    star_tracks: dict[int, list[_StarTrackSample]],
-    total_duration_ms: int,
-    star_symbol_ids: dict[tuple[int, str], str],
-) -> list[str]:
+    step = context.cell_size + context.cell_spacing
     elements: list[str] = []
-    for _star_id, samples in sorted(star_tracks.items()):
-        star_element = _tl_render_star_track(
-            samples, total_duration_ms, star_symbol_ids
+    for template, track in zip(templates, zip(*(frame.stars for frame in frames))):
+        level = max(0, min(255, int(255 * template.brightness)))
+        points = [(context.padding + x * step, context.padding + y * step) for x, y in track]
+        shape = (
+            f'd="M0 {_FLOOR_SHIFT}h{template.size}v{template.size}h-{template.size}z" '
+            f'fill="{_tl_hex((level, level, level))}"'
         )
-        if star_element:
-            elements.append(star_element)
-
+        if len(set(points)) == 1:
+            x, y = points[0]
+            position = f"{math.floor(x)} {_tl_num(round(y, 2))}"
+            elements.append(f'<path {shape} transform="translate({position})"/>')
+            continue
+        motion = _tl_star_cycle(points, context, frame_duration) or _tl_star_samples(
+            points, frame_duration
+        )
+        elements.append(f"<path {shape}>{motion}</path>")
     return elements
 
 
-def _tl_collect_star_tracks(
-    frames: list[SvgTimelineFrame], context: RenderContext
-) -> dict[int, list[_StarTrackSample]]:
-    star_tracks: dict[int, list[_StarTrackSample]] = {}
-    templates = frames[0].star_templates if frames else ()
-    step = context.cell_size + context.cell_spacing
-    padding = context.padding
-    for frame in frames:
-        if len(frame.stars) != len(templates):
-            raise ValueError("SVG star position count changed between frames")
-        frame_time = frame.time_ms
-        for star_index, star in enumerate(frame.stars):
-            template = templates[star_index]
-            samples = star_tracks.get(star_index)
-            if samples is None:
-                samples = []
-                star_tracks[star_index] = samples
-            x = padding + star.x * step
-            y = padding + star.y * step
-            samples.append((frame_time, x, y, template.size, template.brightness))
-    return star_tracks
-
-
-def _tl_collect_star_tracks_and_template_counts(
-    frames: list[SvgTimelineFrame],
-    context: RenderContext,
-) -> tuple[dict[int, list[_StarTrackSample]], dict[tuple[int, str], int]]:
-    star_tracks: dict[int, list[_StarTrackSample]] = {}
-    template_counts: dict[tuple[int, str], int] = {}
-    template_key_cache: dict[tuple[int, float], tuple[int, str]] = {}
-    templates = frames[0].star_templates if frames else ()
-    step = context.cell_size + context.cell_spacing
-    padding = context.padding
-
-    for frame in frames:
-        if len(frame.stars) != len(templates):
-            raise ValueError("SVG star position count changed between frames")
-        frame_time = frame.time_ms
-        for star_index, star in enumerate(frame.stars):
-            template = templates[star_index]
-            samples = star_tracks.get(star_index)
-            if samples is None:
-                samples = []
-                star_tracks[star_index] = samples
-            x = padding + star.x * step
-            y = padding + star.y * step
-            size = template.size
-            brightness = template.brightness
-            samples.append((frame_time, x, y, size, brightness))
-
-            cache_key = (size, brightness)
-            template_key = template_key_cache.get(cache_key)
-            if template_key is None:
-                star_value = max(0, min(255, int(255 * brightness)))
-                fill = _tl_hex((star_value, star_value, star_value))
-                template_key = (size, fill)
-                template_key_cache[cache_key] = template_key
-            template_counts[template_key] = template_counts.get(template_key, 0) + 1
-
-    return star_tracks, template_counts
-
-
-def _tl_render_star_track(
-    samples: list[_StarTrackSample],
-    total_duration_ms: int,
-    star_symbol_ids: dict[tuple[int, str], str],
+def _tl_star_cycle(
+    points: list[tuple[float, float]], context: RenderContext, frame_duration: int
 ) -> str:
-    if not samples:
+    """Describe a falling star as one path travelled at constant speed.
+
+    Each pass is a vertical line; jumping back to the top costs neither length
+    nor time. A final pass ends where the star started, so the cycle repeats
+    without a visible seam. Returns "" when the samples are not such a motion.
+    """
+    # The game holds its final state for a few frames. Stars drift through that
+    # hold just as they drift across the loop.
+    count = len(points)
+    while count > 1 and points[count - 1] == points[count - 2]:
+        count -= 1
+    if count < 3:
+        return ""
+    step = context.cell_size + context.cell_spacing
+    wraps = [i for i in range(1, count) if points[i][1] < points[i - 1][1]]
+    passes = [0, *wraps, count]
+    first, last = max(zip(passes, passes[1:]), key=lambda span: span[1] - span[0])
+    if last - first < 2:
+        return ""
+    speed = (points[last - 1][1] - points[first][1]) / (last - 1 - first)
+    if speed <= 0:
+        return ""
+    for start, end in zip(passes, passes[1:]):
+        x, y = points[start]
+        for offset in range(end - start):
+            sample_x, sample_y = points[start + offset]
+            if sample_x != x or abs(y + offset * speed - sample_y) > 0.01:
+                return ""
+
+    x0, y0 = points[0]
+    top = points[wraps[0]][1] if wraps else context.padding - 2 * step
+    if len(wraps) > 1:
+        period = wraps[1] - wraps[0]
+        if any(b - a != period for a, b in zip(wraps, wraps[1:])):
+            return ""
+        if count - wraps[-1] > period:
+            return ""
+    else:
+        bottom = context.padding + (SHIP_POSITION_Y + 4) * step
+        period = math.floor((bottom - top) / speed) + 1
+    if any(points[wrap][1] != top for wrap in wraps):
         return ""
 
-    symbol_id = _tl_star_symbol_id(samples[0], star_symbol_ids)
-    if symbol_id is None:
-        return ""
+    first_frames = wraps[0] if wraps else max(count, math.floor((bottom - y0) / speed) + 1)
+    # Derive the speed from the rounded pass length so that every full pass
+    # takes exactly ``period`` frames and errors do not accumulate.
+    end = round(top + period * speed, 1)
+    pace = (end - top) / period
+    start_y = round(y0, 1)
+    # Run a hair early so that a sampled wrap frame is already back at the top.
+    first_end = round(start_y + first_frames * pace - _MOTION_LEAD, 2)
+    length = first_end - start_y + max(0, len(wraps)) * (end - top) + max(0.0, start_y - top)
 
-    global_times = [sample[0] for sample in samples]
-    global_points = [(sample[1], sample[2]) for sample in samples]
-
-    wrap_indices = _tl_star_wrap_indices(global_points)
-    forced_indices = _tl_forced_indices_for_wraps(wrap_indices, len(global_points))
-    points, times = _tl_compress_points_with_forced(global_points, global_times, forced_indices)
-    times, points = _tl_pad_local_track(times, points, total_duration_ms)
-
-    start_transform = (
-        f'translate({_tl_num_step(points[0][0], 0.01)} '
-        f'{_tl_num_step(points[0][1], 0.01)})'
+    path = [f"M{math.floor(x0)} {_tl_num(start_y)}V{_tl_num(first_end)}"]
+    path.extend(
+        f"M{math.floor(points[wrap][0])} {_tl_num(top)}V{_tl_num(end)}" for wrap in wraps
     )
-    translate_values = ";".join(
-        f"{_tl_num_step(x, 0.01)} {_tl_num_step(y, 0.01)}" for x, y in points
-    )
-    key_times_attr = _tl_key_times_attr(times, total_duration_ms)
-    animate_transform = (
-        f'<animateTransform attributeName="transform" type="translate" '
-        f'values="{translate_values}" {key_times_attr} dur="{total_duration_ms}ms" '
-        f'repeatCount="indefinite"/>'
+    if start_y > top:
+        path.append(f"M{math.floor(x0)} {_tl_num(top)}V{_tl_num(start_y)}")
+    return (
+        f'<animateMotion path="{"".join(path)}" '
+        f'dur="{_tl_seconds(length / pace, frame_duration)}" repeatCount="indefinite"/>'
     )
 
-    if not wrap_indices:
-        inline_parts = [f'<use href="#{symbol_id}" transform="{start_transform}">']
-        inline_parts.append(animate_transform)
-        inline_parts.append("</use>")
-        inline_markup = "".join(inline_parts)
-        grouped_markup = (
-            f'<g transform="{start_transform}">'
-            f'<use href="#{symbol_id}"/>'
-            f"{animate_transform}</g>"
-        )
-        return _tl_shorter_markup(inline_markup, grouped_markup)
 
-    visibility_times, visibility_values = _tl_star_visibility_track(
-        global_times, wrap_indices, total_duration_ms
+def _tl_star_samples(points: list[tuple[float, float]], frame_duration: int) -> str:
+    """Fallback for stars that do not fall in a regular cycle."""
+    count = len(points)
+    times: list[float] = []
+    values: list[str] = []
+
+    def add(time: float, point: tuple[float, float]) -> None:
+        times.append(time)
+        values.append(f"{math.floor(point[0])} {_tl_num(round(point[1], 2))}")
+
+    jumps = [i for i in range(1, count) if points[i][1] < points[i - 1][1]]
+    for start, end in zip([0, *jumps], [*jumps, count]):
+        for index in _tl_linear_breakpoints([y for _, y in points[start:end]]):
+            add(start + index, points[start + index])
+        add(end, points[end - 1])
+    return (
+        '<animateTransform attributeName="transform" type="translate" '
+        f'values="{";".join(values)}" keyTimes="{_tl_linear_key_times(times, count)}" '
+        f'begin="{_CLOCK}" dur="{_tl_seconds(count, frame_duration)}"/>'
     )
-    visibility_values_attr = ";".join(_tl_num(value) for value in visibility_values)
-    visibility_animate = (
-        f'<animate attributeName="opacity" values="{visibility_values_attr}" '
-        f'{_tl_key_times_attr(visibility_times, total_duration_ms)} '
-        f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-    )
-    initial_opacity = _tl_initial_opacity_attr(visibility_values[0])
-    inline_parts = [
-        f'<use href="#{symbol_id}"{initial_opacity} '
-        f'transform="{start_transform}">'
-    ]
-    inline_parts.append(animate_transform)
-    inline_parts.append(visibility_animate)
-    inline_parts.append("</use>")
-    inline_markup = "".join(inline_parts)
-    grouped_markup = (
-        f'<g{initial_opacity} transform="{start_transform}">'
-        f'<use href="#{symbol_id}"/>'
-        f"{animate_transform}{visibility_animate}</g>"
-    )
-    return _tl_shorter_markup(inline_markup, grouped_markup)
 
 
-def _tl_star_symbol_id(
-    first_sample: _StarTrackSample,
-    star_symbol_ids: dict[tuple[int, str], str],
-) -> str | None:
-    size = first_sample[3]
-    brightness = first_sample[4]
-    star_value = max(0, min(255, int(255 * brightness)))
-    fill = _tl_hex((star_value, star_value, star_value))
-    return star_symbol_ids.get((size, fill))
+# Enemies
 
 
-def _tl_shorter_markup(first: str, second: str) -> str:
-    if len(second) < len(first):
-        return second
-    return first
-
-
-def _tl_star_wrap_indices(points: list[_Point]) -> list[int]:
-    # Track vertical wrap points so stars can be hidden briefly while
-    # jumping from bottom back to top.
-    wrap_indices: list[int] = []
-    for index in range(1, len(points)):
-        prev_y = points[index - 1][1]
-        curr_y = points[index][1]
-        if curr_y < prev_y - 0.5:
-            wrap_indices.append(index)
-    return wrap_indices
-
-
-def _tl_forced_indices_for_wraps(wrap_indices: list[int], point_count: int) -> set[int]:
-    forced_indices = {0, point_count - 1}
-    for index in wrap_indices:
-        forced_indices.add(index - 1)
-        forced_indices.add(index)
-    return forced_indices
-
-
-def _tl_star_visibility_track(
-    global_times: list[int], wrap_indices: list[int], total_duration_ms: int
-) -> tuple[list[int], list[float]]:
-    visibility_events: list[tuple[int, float]] = [(0, 1.0), (total_duration_ms, 1.0)]
-    for index in wrap_indices:
-        t_prev = global_times[index - 1]
-        t_curr = global_times[index]
-        off_start = min(total_duration_ms, max(0, t_prev + 1))
-        off_end = min(total_duration_ms, max(off_start, t_curr))
-        on_time = min(total_duration_ms, off_end + 1)
-        visibility_events.extend(
-            [
-                (max(0, t_prev), 1.0),
-                (off_start, 0.0),
-                (off_end, 0.0),
-                (on_time, 1.0),
-            ]
-        )
-
-    visibility_events.sort(key=lambda item: item[0])
-    visibility_times = [event_time for event_time, _ in visibility_events]
-    visibility_values = [event_value for _, event_value in visibility_events]
-    visibility_times, visibility_values = _tl_compress_scalar_track(
-        visibility_times, visibility_values
-    )
-    return _tl_pad_local_track(visibility_times, visibility_values, total_duration_ms)
-
-
-def _tl_collect_enemy_track_data(frames: list[SvgTimelineFrame]) -> _EnemyTrackData:
-    enemies_by_id: dict[str, tuple[int, int]] = {}
-    for enemy in frames[0].enemies:
-        enemies_by_id[enemy.id] = (enemy.x, enemy.y)
-
-    frame_times = [frame.time_ms for frame in frames]
-    health_series_by_id = {
-        enemy_id: [None] * len(frames) for enemy_id in enemies_by_id
-    }
-    for frame_index, frame in enumerate(frames):
-        for enemy in frame.enemies:
-            health_series = health_series_by_id.get(enemy.id)
-            if health_series is not None:
-                health_series[frame_index] = enemy.health
-
-    return _EnemyTrackData(
-        enemies_by_id=enemies_by_id,
-        frame_times=frame_times,
-        health_series_by_id=health_series_by_id,
-    )
+def _tl_enemy_outline(context: RenderContext) -> str:
+    """Pillow's radius-2 corner is a single missing pixel; draw exactly that."""
+    side = context.cell_size - 1
+    return f"h{side}v1h1v{side}h-1v1h-{side}v-1h-1v-{side}h1z"
 
 
 def _tl_enemy_elements(
-    enemy_track_data: _EnemyTrackData,
+    enemies: dict[tuple[int, int], list[tuple[int, int]]],
     context: RenderContext,
-    total_duration_ms: int,
-    fill_palette: dict[str, str],
-    grouping: _EnemyGroupingMode = "column",
+    frame_count: int,
+    frame_duration: int,
 ) -> list[str]:
-    enemies_by_id = enemy_track_data.enemies_by_id
-    frame_times = enemy_track_data.frame_times
-    health_series_by_id = enemy_track_data.health_series_by_id
+    """Draw one path per enemy, grouped by the order in which they disappear.
 
-    grouped_enemy_ids: dict[int, list[str]] = {}
-    if grouping == "column":
-        for enemy_id, (x_cell, _) in enemies_by_id.items():
-            grouped_enemy_ids.setdefault(x_cell, []).append(enemy_id)
-    elif grouping == "row":
-        for enemy_id, (_, y_cell) in enemies_by_id.items():
-            grouped_enemy_ids.setdefault(y_cell, []).append(enemy_id)
-    else:
-        raise ValueError(f"Unknown enemy grouping: {grouping}")
-
-    elements: list[str] = []
-    for group_cell in sorted(grouped_enemy_ids):
-        if grouping == "column":
-            group_offset, _ = context.get_cell_position(group_cell, 0)
-            axis_attr = "y"
-            group_transform = f'translate({_tl_num(group_offset)} 0)'
-        else:
-            _, group_offset = context.get_cell_position(0, group_cell)
-            axis_attr = "x"
-            group_transform = f'translate(0 {_tl_num(group_offset)})'
-
-        group_parts: list[str] = []
-        for enemy_id in sorted(grouped_enemy_ids[group_cell]):
-            x_cell, y_cell = enemies_by_id[enemy_id]
-            if grouping == "column":
-                _, axis_value = context.get_cell_position(0, y_cell)
-            else:
-                axis_value, _ = context.get_cell_position(x_cell, 0)
-
-            health_series = health_series_by_id[enemy_id]
-
-            initial_health = next((value for value in health_series if value is not None), None)
-            if initial_health is None:
-                continue
-
-            fill_times: list[int] = [0]
-            fill_classes: list[str] = [
-                fill_palette[_tl_hex(context.enemy_colors.get(initial_health, context.enemy_colors[1]))]
-            ]
-            previous: int | None = initial_health
-
-            for index, health in enumerate(health_series):
-                current_ms = frame_times[index]
-                if health is None:
-                    previous = None
-                    continue
-                if previous is None:
-                    previous = health
-                    continue
-                if health != previous:
-                    fill_times.append(current_ms)
-                    fill_classes.append(
-                        fill_palette[_tl_hex(context.enemy_colors.get(health, context.enemy_colors[1]))]
-                    )
-                    previous = health
-
-            fill_times, fill_classes = _tl_compress_discrete_track(fill_times, fill_classes)
-            fill_times, fill_classes = _tl_pad_local_track(fill_times, fill_classes, total_duration_ms)
-            initial_fill_class = fill_classes[0]
-            rect_parts = [
-                f'<use href="#e" {axis_attr}="{_tl_num(axis_value)}" class="{initial_fill_class}">'
-            ]
-            if _tl_has_distinct_values(fill_classes):
-                fill_class_values = ";".join(fill_classes)
-                rect_parts.append(
-                    f'<animate attributeName="class" values="{fill_class_values}" '
-                    f'{_tl_key_times_attr(fill_times, total_duration_ms)} '
-                    f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-                )
-
-            presence_values = [1.0 if health is not None else 0.0 for health in health_series]
-            enemy_presence_times, presence_values = _tl_compress_scalar_track(
-                frame_times, presence_values
-            )
-            enemy_presence_times, presence_values = _tl_pad_local_track(
-                enemy_presence_times, presence_values, total_duration_ms
-            )
-            if any(value < 0.5 for value in presence_values):
-                presence_value_text = ";".join(
-                    "1" if value >= 0.5 else "0" for value in presence_values
-                )
-                rect_parts.append(
-                    f'<animate attributeName="opacity" values="{presence_value_text}" '
-                    f'{_tl_key_times_attr(enemy_presence_times, total_duration_ms)} '
-                    f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-                )
-
-            rect_parts.append("</use>")
-            group_parts.append("".join(rect_parts))
-
-        if group_parts:
-            elements.append(f'<g transform="{group_transform}">{"".join(group_parts)}</g>')
-
-    return elements
-
-
-def _tl_bullet_elements(
-    frames: list[SvgTimelineFrame],
-    context: RenderContext,
-    total_duration_ms: int,
-) -> list[str]:
-    bullet_frames = [{bullet.id: bullet for bullet in frame.bullets} for frame in frames]
-    slot_tracks = _tl_build_object_slot_tracks(
-        bullet_frames,
-        reuse_slots_within_frame=False,
+    Only active animations cost anything during playback. An enemy's animation
+    sleeps until its first hit and ends when its whole wave is gone, from where
+    a single animation keeps the wave hidden.
+    """
+    survivors = [cell for cell, track in enemies.items() if track[-1][1]]
+    fallen = sorted(
+        (cell for cell, track in enemies.items() if not track[-1][1]),
+        key=lambda cell: (enemies[cell][-1][0], cell),
     )
-    frame_times = [frame.time_ms for frame in frames]
-
-    elements: list[str] = []
-    for slot_track in slot_tracks:
-        if all(state is None for state in slot_track):
-            continue
-
-        first_active = next((state for state in slot_track if state is not None), None)
-        if first_active is None:
-            continue
-        first_x, first_y = context.get_cell_position(first_active.x, first_active.y)
-        last_point = (
-            float(int(round(first_x + context.cell_size / 2))),
-            float(int(round(first_y + context.cell_size / 2))),
+    elements = [
+        _tl_enemy_path(cell, enemies[cell], context, frame_count, frame_duration)
+        for cell in sorted(survivors)
+    ]
+    for offset in range(0, len(fallen), _ENEMY_WAVE_SIZE):
+        wave = fallen[offset : offset + _ENEMY_WAVE_SIZE]
+        cleared = enemies[wave[-1]][-1][0]
+        paths = "".join(
+            _tl_enemy_path(cell, enemies[cell], context, cleared, frame_duration)
+            for cell in sorted(wave)
         )
-
-        position_values: list[tuple[float, float]] = []
-        opacity_values: list[float] = []
-
-        for bullet in slot_track:
-            if bullet is not None:
-                x, y = context.get_cell_position(bullet.x, bullet.y)
-                last_point = (
-                    float(int(round(x + context.cell_size / 2))),
-                    float(int(round(y + context.cell_size / 2))),
-                )
-                opacity_values.append(1.0)
-            else:
-                opacity_values.append(0.0)
-            position_values.append(last_point)
-
-        times = [*frame_times, total_duration_ms]
-        position_values.append(position_values[-1])
-        opacity_values.append(opacity_values[-1])
-
-        forced_indices = _tl_transition_forced_indices(opacity_values)
-        track_points, track_times = _tl_compress_points_with_forced(
-            position_values, times, forced_indices
+        elements.append(
+            f'<g>{paths}<set attributeName="display" to="none" '
+            f'begin="{_tl_begin_list([cleared], frame_duration)}" end="m.end"/></g>'
         )
-        track_times, track_points = _tl_pad_local_track(track_times, track_points, total_duration_ms)
-
-        opacity_times, opacity_values = _tl_compress_scalar_track(times, opacity_values)
-        opacity_times, opacity_values = _tl_pad_local_track(
-            opacity_times, opacity_values, total_duration_ms
-        )
-
-        opacity_animate = (
-            f'<animate attributeName="opacity" '
-            f'values="{";".join(_tl_num(value) for value in opacity_values)}" '
-            f'{_tl_key_times_attr(opacity_times, total_duration_ms)} '
-            f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-        )
-
-        point_animate = _tl_point_animate_transform(track_points, track_times, total_duration_ms)
-        initial_opacity = _tl_initial_opacity_attr(opacity_values[0])
-        inline_markup = (
-            f'<use href="#b"{initial_opacity} '
-            f'transform="translate({_tl_num(track_points[0][0])} {_tl_num(track_points[0][1])})">'
-            f"{point_animate}"
-            f"{opacity_animate}</use>"
-        )
-        grouped_markup = (
-            f'<g{initial_opacity} '
-            f'transform="translate({_tl_num(track_points[0][0])} {_tl_num(track_points[0][1])})">'
-            f'<use href="#b"/>'
-            f"{point_animate}"
-            f'<animate attributeName="opacity" '
-            f'values="{";".join(_tl_num(value) for value in opacity_values)}" '
-            f'{_tl_key_times_attr(opacity_times, total_duration_ms)} '
-            f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/></g>'
-        )
-        elements.append(_tl_shorter_markup(inline_markup, grouped_markup))
-
     return elements
 
 
-def _tl_star_template_defs(
-    frames: list[SvgTimelineFrame],
-) -> tuple[list[str], dict[tuple[int, str], str]]:
-    if not frames:
-        return [], {}
-
-    template_counts: dict[tuple[int, str], int] = {}
-    template_key_cache: dict[tuple[int, float], tuple[int, str]] = {}
-    for frame in frames:
-        for star in frame.stars:
-            cache_key = (star.size, star.brightness)
-            template_key = template_key_cache.get(cache_key)
-            if template_key is None:
-                star_value = max(0, min(255, int(255 * star.brightness)))
-                fill = _tl_hex((star_value, star_value, star_value))
-                template_key = (star.size, fill)
-                template_key_cache[cache_key] = template_key
-            template_counts[template_key] = template_counts.get(template_key, 0) + 1
-
-    return _tl_star_template_defs_from_counts(template_counts)
-
-
-def _tl_star_template_defs_from_counts(
-    template_counts: dict[tuple[int, str], int],
-) -> tuple[list[str], dict[tuple[int, str], str]]:
-    if not template_counts:
-        return [], {}
-
-    symbol_ids = _tl_assign_compact_names_by_count(template_counts, reserved={"b", "s", "e"})
-
-    defs: list[str] = []
-    for (size, fill), symbol_id in sorted(symbol_ids.items(), key=lambda item: item[1]):
-        defs.append(
-            f'<rect id="{symbol_id}" width="{size}" height="{size}" fill="{fill}"/>'
+def _tl_enemy_path(
+    cell: tuple[int, int],
+    track: list[tuple[int, int]],
+    context: RenderContext,
+    end: int,
+    frame_duration: int,
+) -> str:
+    """One enemy, animated from its first hit up to frame ``end``."""
+    colors = [
+        _tl_hex(context.enemy_colors.get(health, context.enemy_colors[1])) if health else _GONE
+        for _, health in track
+    ]
+    steps = [(frame, color) for (frame, _), color in zip(track[1:], colors[1:]) if frame < end]
+    x, y = context.get_cell_position(*cell)
+    path = f'<path d="M{_tl_num(x + 1)} {_tl_num(y)}&z;" fill="{colors[0]}"'
+    if not steps:
+        return f"{path}/>"
+    start = steps[0][0]
+    begin = _tl_begin_list([start], frame_duration)
+    duration = _tl_seconds(end - start, frame_duration)
+    if len(steps) == 1:
+        animate = f'<set attributeName="fill" to="{steps[0][1]}" begin="{begin}" dur="{duration}"/>'
+    else:
+        key_times = _tl_discrete_key_times([frame - start for frame, _ in steps], end - start)
+        animate = (
+            f'<animate attributeName="fill" values="{";".join(color for _, color in steps)}" '
+            f'keyTimes="{key_times}" calcMode="discrete" begin="{begin}" dur="{duration}"/>'
         )
-    return defs, symbol_ids
+    return f"{path}>{animate}</path>"
 
 
-def _tl_explosion_path_points(explosion: ExplosionFrameState) -> list[tuple[int, int]]:
-    points: list[tuple[int, int]] = []
-    used: set[tuple[int, int]] = set()
-    for angle in explosion.particle_angles:
-        x = int(round(explosion.max_radius * math.cos(angle)))
-        y = int(round(explosion.max_radius * math.sin(angle)))
-        point = (x, y)
-        if point in used:
-            continue
-        used.add(point)
-        points.append(point)
-    return points
+def _tl_discrete_track(
+    attribute: str,
+    frames: Sequence[int],
+    values: Sequence[str],
+    frame_duration: int,
+    earliest: Sequence[float] | None = None,
+    kind: str = "",
+) -> str:
+    """Step through values, then hold the last one until the clock restarts.
+
+    ``earliest`` widens the window in which a step may happen, for steps made
+    while the object is hidden.
+    """
+    span = frames[-1]
+    tag = "animateTransform" if kind else "animate"
+    type_attr = f' type="{kind}"' if kind else ""
+    return (
+        f'<{tag} attributeName="{attribute}"{type_attr} values="{";".join(values)}" '
+        f'keyTimes="{_tl_discrete_key_times(frames, span, earliest)}" calcMode="discrete" '
+        f'begin="{_CLOCK}" dur="{_tl_seconds(span, frame_duration)}" fill="freeze"/>'
+    )
+
+
+# Explosions
 
 
 def _tl_explosion_progress(explosion: ExplosionFrameState) -> float:
@@ -685,718 +422,380 @@ def _tl_explosion_progress(explosion: ExplosionFrameState) -> float:
     return min(1.0, max(0.0, explosion.elapsed_time / explosion.duration))
 
 
-def _tl_explosion_fade(
-    progress: float,
-) -> float:
-    # Match raster/WebP behavior: blend bullet color over background using
-    # 8-bit alpha derived from explosion progress.
-    return int(255 * max(0.0, 1.0 - progress)) / 255.0
+def _tl_explosion_stroke(progress: float, context: RenderContext) -> tuple[str, int]:
+    alpha = int(255 * (1.0 - progress))
+    size = int((1 - progress * 0.5) * 3) + 1
+    return _tl_over_background(context.bullet_color, alpha, context), 2 * size + 1
 
 
-def _tl_explosion_particle_size(progress: float) -> int:
-    return int((1 - progress * 0.5) * 3) + 1
-
-
-def _tl_explosion_path_data(points: list[tuple[int, int]]) -> str:
-    return "".join(f"M{x} {y}h0" for x, y in points)
-
-
-def _tl_explosion_center(context: RenderContext, x_cell: float, y_cell: float) -> _Point:
-    x, y = context.get_cell_position(x_cell, y_cell)
-    return (
-        float(int(round(x + context.cell_size / 2))),
-        float(int(round(y + context.cell_size / 2))),
-    )
-
-
-def _tl_sample_explosion_track(
-    slot_track: list[ExplosionFrameState | None],
-    context: RenderContext,
-    bullet_rgb: tuple[int, int, int],
-    background_rgb: tuple[int, int, int],
-) -> _ExplosionTrackSamples | None:
-    first_active = next((state for state in slot_track if state is not None), None)
-    if first_active is None:
-        return None
-
-    first_points = _tl_explosion_path_points(first_active)
-    if not first_points:
-        return None
-
-    current_path = _tl_explosion_path_data(first_points)
-    current_progress = _tl_explosion_progress(first_active)
-    current_width = float(_tl_explosion_particle_size(current_progress) * 2 + 1)
-    current_color = _tl_blend_hex_over_background(
-        bullet_rgb,
-        background_rgb,
-        _tl_explosion_fade(current_progress),
-    )
-    current_center = _tl_explosion_center(context, first_active.x, first_active.y)
-
-    samples = _ExplosionTrackSamples(
-        path_values=[],
-        center_values=[],
-        progress_values=[],
-        stroke_width_values=[],
-        stroke_color_values=[],
-        opacity_values=[],
-    )
-
-    # Carry forward the latest sampled values while the slot is active;
-    # when a slot is inactive we keep position/path stable and fade opacity to 0.
-    for explosion in slot_track:
-        if explosion is not None:
-            points = _tl_explosion_path_points(explosion)
-            if points:
-                current_path = _tl_explosion_path_data(points)
-            current_progress = _tl_explosion_progress(explosion)
-            current_width = float(_tl_explosion_particle_size(current_progress) * 2 + 1)
-            current_color = _tl_blend_hex_over_background(
-                bullet_rgb,
-                background_rgb,
-                _tl_explosion_fade(current_progress),
-            )
-            current_center = _tl_explosion_center(context, explosion.x, explosion.y)
-            samples.opacity_values.append(1.0)
+def _tl_dots(points: Iterable[tuple[int, int]]) -> str:
+    """Zero-length closed subpaths; the square line cap turns each into a dot."""
+    parts: list[str] = []
+    previous: tuple[int, int] | None = None
+    for x, y in dict.fromkeys(points):
+        if previous is None:
+            command = "M"
         else:
-            samples.opacity_values.append(0.0)
-
-        samples.path_values.append(current_path)
-        samples.center_values.append(current_center)
-        samples.progress_values.append(current_progress)
-        samples.stroke_width_values.append(current_width)
-        samples.stroke_color_values.append(current_color)
-
-    return samples
-
-
-def _tl_extend_explosion_track_to_loop_end(
-    samples: _ExplosionTrackSamples, frame_times: list[int], total_duration_ms: int
-) -> list[int]:
-    times = [*frame_times, total_duration_ms]
-    samples.path_values.append(samples.path_values[-1])
-    samples.center_values.append(samples.center_values[-1])
-    samples.progress_values.append(samples.progress_values[-1])
-    samples.stroke_width_values.append(samples.stroke_width_values[-1])
-    samples.stroke_color_values.append(samples.stroke_color_values[-1])
-    samples.opacity_values.append(samples.opacity_values[-1])
-    return times
-
-
-def _tl_explosion_path_markup(
-    d_values: list[str],
-    d_times: list[int],
-    progress_values: list[float],
-    progress_times: list[int],
-    stroke_width_values: list[float],
-    stroke_width_times: list[int],
-    stroke_class_values: list[str],
-    stroke_color_times: list[int],
-    total_duration_ms: int,
-) -> str:
-    compact_parts = [
-        f'<path d="{d_values[0]}" fill="none" class="{stroke_class_values[0]}" '
-        f'stroke-width="{_tl_num(stroke_width_values[0])}" stroke-linecap="square" '
-        f'vector-effect="non-scaling-stroke" transform="scale({_tl_num(progress_values[0])})">'
-    ]
-    full_parts = list(compact_parts)
-    if len(d_values) > 1:
-        d_animate = (
-            f'<animate attributeName="d" values="{";".join(d_values)}" '
-            f'{_tl_key_times_attr(d_times, total_duration_ms)} '
-            f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-        )
-        compact_parts.append(d_animate)
-        full_parts.append(d_animate)
-
-    scale_animate = _tl_scalar_animate_transform(
-        "scale", progress_values, progress_times, total_duration_ms
-    )
-    if scale_animate:
-        compact_parts.append(scale_animate)
-        full_parts.append(scale_animate)
-
-    compact_parts.append(
-        f'<animate attributeName="stroke-width" '
-        f'values="{";".join(_tl_num(value) for value in stroke_width_values)}" '
-        f'{_tl_key_times_attr(stroke_width_times, total_duration_ms)} '
-        f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-    )
-    full_parts.append(
-        f'<animate attributeName="stroke-width" '
-        f'values="{";".join(_tl_num(value) for value in stroke_width_values)}" '
-        f'{_tl_key_times_attr(stroke_width_times, total_duration_ms)} '
-        f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-    )
-
-    compact_parts.append(
-        f'<animate attributeName="class" '
-        f'values="{";".join(stroke_class_values)}" '
-        f'{_tl_key_times_attr(stroke_color_times, total_duration_ms)} '
-        f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-    )
-    full_parts.append(
-        f'<animate attributeName="class" '
-        f'values="{";".join(stroke_class_values)}" '
-        f'{_tl_key_times_attr(stroke_color_times, total_duration_ms)} '
-        f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-    )
-    compact_parts.append("</path>")
-    full_parts.append("</path>")
-    return _tl_shorter_markup("".join(compact_parts), "".join(full_parts))
+            command = "m"
+            x, y = x - previous[0], y - previous[1]
+        parts.append(f"{command}{x}{'' if y < 0 else ' '}{y}z")
+        previous = (x, y) if previous is None else (previous[0] + x, previous[1] + y)
+    return "".join(parts)
 
 
 def _tl_explosion_elements(
-    frames: list[SvgTimelineFrame],
+    blasts: list[_Blast], context: RenderContext, frame_count: int, frame_duration: int
+) -> list[str]:
+    profiles: dict[tuple[float, ...], list[_Blast]] = {}
+    for blast in blasts:
+        profiles.setdefault(tuple(round(p, 4) for p in blast.progress), []).append(blast)
+
+    moving: list[str] = []
+    phases: dict[float, list[tuple[int, int, str]]] = {}
+    for profile, members in profiles.items():
+        distinct = len(set(profile))
+        # Bytes: a moving slot has fixed markup, exact pixels cost per phase.
+        if distinct > 1 and 450 + 85 * len(members) < 64 * distinct * len(members):
+            moving.extend(_tl_moving_blasts(profile, members, context, frame_count, frame_duration))
+            continue
+        for blast in members:
+            _tl_add_exact_phases(blast, profile, context, phases)
+
+    exact = [
+        _tl_exact_blasts(progress, spans, context, frame_duration)
+        for progress, spans in sorted(phases.items(), reverse=True)
+    ]
+    if not moving and not exact:
+        return []
+    return [
+        f'<g transform="translate({_tl_num(_TIE_SHIFT)} {_tl_num(_TIE_SHIFT)})" '
+        f'stroke-linecap="square">{"".join(moving + exact)}</g>'
+    ]
+
+
+def _tl_blast_center(state: ExplosionFrameState, context: RenderContext) -> tuple[float, float]:
+    x, y = context.get_cell_position(state.x, state.y)
+    return x + context.cell_size // 2, y + context.cell_size // 2
+
+
+def _tl_add_exact_phases(
+    blast: _Blast,
+    profile: tuple[float, ...],
     context: RenderContext,
-    total_duration_ms: int,
-    stroke_palette: dict[str, str],
-) -> list[str]:
-    """Build animated explosion paths by reusing object slots across frames."""
-    explosion_frames = [{explosion.id: explosion for explosion in frame.explosions} for frame in frames]
-    slot_tracks = _tl_build_object_slot_tracks(explosion_frames)
-    frame_times = [frame.time_ms for frame in frames]
-
-    bullet_rgb = context.bullet_color
-    background_rgb = context.background_color
-    elements: list[str] = []
-
-    for slot_track in slot_tracks:
-        samples = _tl_sample_explosion_track(
-            slot_track,
-            context,
-            bullet_rgb,
-            background_rgb,
-        )
-        if samples is None:
-            continue
-
-        times = _tl_extend_explosion_track_to_loop_end(samples, frame_times, total_duration_ms)
-
-        d_times, d_values = _tl_compress_discrete_track(times, samples.path_values)
-        d_times, d_values = _tl_pad_local_track(d_times, d_values, total_duration_ms)
-
-        center_times, center_values = _tl_compress_discrete_points(times, samples.center_values)
-        center_times, center_values = _tl_pad_local_track(center_times, center_values, total_duration_ms)
-
-        progress_forced_indices = _tl_transition_forced_indices(samples.opacity_values)
-        progress_times, progress_values = _tl_compress_linear_scalar_track(
-            times,
-            samples.progress_values,
-            forced_indices=progress_forced_indices,
-            eps=1e-12,
-        )
-        progress_times, progress_values = _tl_pad_local_track(
-            progress_times, progress_values, total_duration_ms
-        )
-
-        stroke_width_times, stroke_width_values = _tl_compress_scalar_track(
-            times, samples.stroke_width_values
-        )
-        stroke_width_times, stroke_width_values = _tl_pad_local_track(
-            stroke_width_times, stroke_width_values, total_duration_ms
-        )
-
-        stroke_color_times, stroke_color_values = _tl_compress_discrete_track(
-            times, samples.stroke_color_values
-        )
-        stroke_color_times, stroke_color_values = _tl_pad_local_track(
-            stroke_color_times, stroke_color_values, total_duration_ms
-        )
-
-        opacity_times, opacity_values = _tl_compress_scalar_track(
-            times, samples.opacity_values
-        )
-        opacity_times, opacity_values = _tl_pad_local_track(
-            opacity_times, opacity_values, total_duration_ms
-        )
-
-        stroke_class_values = [stroke_palette[value] for value in stroke_color_values]
-        path_markup = _tl_explosion_path_markup(
-            d_values=d_values,
-            d_times=d_times,
-            progress_values=progress_values,
-            progress_times=progress_times,
-            stroke_width_values=stroke_width_values,
-            stroke_width_times=stroke_width_times,
-            stroke_class_values=stroke_class_values,
-            stroke_color_times=stroke_color_times,
-            total_duration_ms=total_duration_ms,
-        )
-
-        opacity_animate = (
-            f'<animate attributeName="opacity" '
-            f'values="{";".join(_tl_num(value) for value in opacity_values)}" '
-            f'{_tl_key_times_attr(opacity_times, total_duration_ms)} '
-            f'dur="{total_duration_ms}ms" repeatCount="indefinite" calcMode="discrete"/>'
-        )
-        initial_opacity = _tl_initial_opacity_attr(opacity_values[0])
-        elements.append(
-            f'<g{initial_opacity} '
-            f'transform="translate({_tl_num(center_values[0][0])} {_tl_num(center_values[0][1])})">'
-            f'{_tl_point_animate_transform(center_values, center_times, total_duration_ms, discrete=True)}'
-            f"{opacity_animate}{path_markup}</g>"
-        )
-
-    return elements
-
-
-def _tl_ship_elements(
-    frames: list[SvgTimelineFrame], context: RenderContext, total_duration_ms: int
-) -> list[str]:
-    y_top = context.get_cell_position(0.0, SHIP_POSITION_Y)[1]
-    times = [frame.time_ms for frame in frames]
-    x_values = [_tl_ship_center_x(context, frame.ship_x) for frame in frames]
-    times, x_values = _tl_compress_linear_scalar_track(times, x_values, eps=1e-12)
-    times, x_values = _tl_pad_local_track(times, x_values, total_duration_ms)
-    use_start = (
-        f'<use href="#s" transform="translate(0 {_tl_num(y_top)})" x="{_tl_num(x_values[0])}"'
-    )
-    values = ";".join(_tl_num(value) for value in x_values)
-    key_times_attr = _tl_key_times_attr(times, total_duration_ms)
-    animate_x = _tl_scalar_animate(
-        attribute_name="x",
-        values=values,
-        key_times_attr=key_times_attr,
-        total_duration_ms=total_duration_ms,
-        discrete=False,
-    )
-    inline_markup = f"{use_start}>{animate_x}</use>"
-
-    grouped_markup = (
-        f'<g transform="translate(0 {_tl_num(y_top)})"><use href="#s" x="{_tl_num(x_values[0])}">'
-        f"{animate_x}</use></g>"
-    )
-    return [_tl_shorter_markup(inline_markup, grouped_markup)]
-
-
-def _tl_transition_forced_indices(values: list[float], threshold: float = 0.5) -> set[int]:
-    if not values:
-        return {0}
-
-    forced = {0, len(values) - 1}
-    for index in range(1, len(values)):
-        prev_on = values[index - 1] >= threshold
-        curr_on = values[index] >= threshold
-        if prev_on == curr_on:
-            continue
-        forced.add(index - 1)
-        forced.add(index)
-    return forced
-
-
-def _tl_initial_opacity_attr(value: float) -> str:
-    if abs(value - 1.0) < 1e-9:
-        return ""
-    return f' opacity="{_tl_num(value)}"'
-
-
-def _tl_has_distinct_floats(values: list[float], eps: float = 1e-9) -> bool:
-    if not values:
-        return False
-    first = values[0]
-    return any(abs(value - first) > eps for value in values[1:])
-
-
-def _tl_has_distinct_points(points: list[_Point], eps: float = 1e-9) -> bool:
-    if not points:
-        return False
-    first_x, first_y = points[0]
-    return any(abs(x - first_x) > eps or abs(y - first_y) > eps for x, y in points[1:])
-
-
-def _tl_scalar_animate(
-    attribute_name: str,
-    values: str,
-    key_times_attr: str,
-    total_duration_ms: int,
-    discrete: bool = False,
-) -> str:
-    attrs = [
-        f'attributeName="{attribute_name}"',
-        f'values="{values}"',
-    ]
-    if key_times_attr:
-        attrs.append(key_times_attr)
-    attrs.extend(
-        [
-            f'dur="{total_duration_ms}ms"',
-            'repeatCount="indefinite"',
-        ]
-    )
-    if discrete:
-        attrs.append('calcMode="discrete"')
-    return f'<animate {" ".join(attrs)}/>'
-
-
-def _tl_scalar_animate_transform(
-    transform_type: str,
-    values: list[float],
-    times: list[int],
-    total_duration_ms: int,
-    discrete: bool = False,
-) -> str:
-    if not _tl_has_distinct_floats(values):
-        return ""
-    value_text = ";".join(_tl_num(value) for value in values)
-    key_times_attr = _tl_key_times_attr(times, total_duration_ms)
-    attrs = [
-        'attributeName="transform"',
-        f'type="{transform_type}"',
-        f'values="{value_text}"',
-    ]
-    if key_times_attr:
-        attrs.append(key_times_attr)
-    attrs.extend(
-        [
-            f'dur="{total_duration_ms}ms"',
-            'repeatCount="indefinite"',
-        ]
-    )
-    if discrete:
-        attrs.append('calcMode="discrete"')
-    return f'<animateTransform {" ".join(attrs)}/>'
-
-
-def _tl_point_animate_transform(
-    points: list[_Point],
-    times: list[int],
-    total_duration_ms: int,
-    discrete: bool = False,
-) -> str:
-    if not _tl_has_distinct_points(points):
-        return ""
-    value_text = ";".join(f"{_tl_num(x)} {_tl_num(y)}" for x, y in points)
-    key_times_attr = _tl_key_times_attr(times, total_duration_ms)
-    attrs = [
-        'attributeName="transform"',
-        'type="translate"',
-        f'values="{value_text}"',
-    ]
-    if key_times_attr:
-        attrs.append(key_times_attr)
-    attrs.extend(
-        [
-            f'dur="{total_duration_ms}ms"',
-            'repeatCount="indefinite"',
-        ]
-    )
-    if discrete:
-        attrs.append('calcMode="discrete"')
-    return f'<animateTransform {" ".join(attrs)}/>'
-
-
-def _tl_bullet_shape_elements(context: RenderContext) -> list[str]:
-    bullet_rgb = context.bullet_color
-    background_rgb = context.background_color
-    step = context.cell_size + context.cell_spacing
-    rects_by_fill: dict[str, list[tuple[int, int, int, int]]] = {}
-
-    def _add_rect(cx: float, cy: float, rx: float, ry: float, fill: str) -> None:
-        x1, y1 = cx - rx, cy - ry
-        x2, y2 = cx + rx, cy + ry
-        left = math.floor(min(x1, x2))
-        top = math.floor(min(y1, y2))
-        right = math.floor(max(x1, x2))
-        bottom = math.floor(max(y1, y2))
-        w = max(1, right - left + 1)
-        h = max(1, bottom - top + 1)
-        rects_by_fill.setdefault(fill, []).append((left, top, w, h))
-
-    for i in range(BULLET_TRAILING_LENGTH):
-        trail_y = (i + 1) * BULLET_TRAIL_SPACING * step
-        fade = (i + 1) / BULLET_TRAILING_LENGTH / 2
-        fill = _tl_blend_hex_over_background(bullet_rgb, background_rgb, fade)
-        _add_rect(0.0, trail_y, 0.5, 4.0, fill)
-
-    for offset, fade in [(0.6, 0.3), (0.4, 0.4), (0.2, 0.5), (0.0, 1.0)]:
-        fill = _tl_blend_hex_over_background(bullet_rgb, background_rgb, fade)
-        _add_rect(0.0, 0.0, 0.5 + offset, 4.0 + offset, fill)
-
-    shapes: list[str] = []
-    for fill, rects in rects_by_fill.items():
-        if len(rects) == 1:
-            x, y, w, h = rects[0]
-            shapes.append(
-                f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{fill}"/>'
+    phases: dict[float, list[tuple[int, int, str]]],
+) -> None:
+    center_x, center_y = _tl_blast_center(blast.state, context)
+    start = 0
+    while start < len(profile):
+        end = start + 1
+        while end < len(profile) and profile[end] == profile[start]:
+            end += 1
+        distance = blast.progress[start] * blast.state.max_radius
+        dots = _tl_dots(
+            (
+                int(center_x + distance * math.cos(angle)),
+                int(center_y + distance * math.sin(angle)),
             )
-        else:
-            d = "".join(f"M{x} {y}h{w}v{h}h-{w}z" for x, y, w, h in rects)
-            shapes.append(f'<path d="{d}" fill="{fill}"/>')
-    return shapes
+            for angle in sorted(blast.state.particle_angles)
+        )
+        phases.setdefault(profile[start], []).append((blast.start + start, blast.start + end, dots))
+        start = end
 
 
-def _tl_ship_symbol_elements(context: RenderContext) -> list[str]:
-    ship = context.ship_color
-    height = context.cell_size
-    wing_width = 8
-
-    anchor_x = 24
-    anchor_y = 6
-    canvas_w = 48
-    canvas_h = 32
-    center_x = anchor_x
-    y_top = anchor_y
-
-    img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img, "RGBA")
-
-    draw.polygon(
-        [
-            (center_x - 2, y_top + height * 0.5),
-            (center_x - wing_width, y_top + height * 0.8),
-            (center_x - wing_width, y_top + height * 1),
-            (center_x - 2, y_top + height * 0.7),
-        ],
-        fill=(*ship, 128),
-    )
-    draw.rectangle(
-        [
-            center_x - wing_width - 1,
-            y_top + height * 0.5,
-            center_x - wing_width,
-            y_top + height * 1,
-        ],
-        fill=ship,
-    )
-    draw.polygon(
-        [
-            (center_x + 2, y_top + height * 0.5),
-            (center_x + wing_width, y_top + height * 0.8),
-            (center_x + wing_width, y_top + height * 1),
-            (center_x + 2, y_top + height * 0.7),
-        ],
-        fill=(*ship, 128),
-    )
-    draw.rectangle(
-        [
-            center_x + wing_width,
-            y_top + height * 0.5,
-            center_x + wing_width + 1,
-            y_top + height * 1,
-        ],
-        fill=ship,
-    )
-    draw.polygon(
-        [
-            (center_x, y_top),
-            (center_x - 3, y_top + height * 0.7),
-            (center_x, y_top + height),
-            (center_x + 3, y_top + height * 0.7),
-        ],
-        fill=ship,
+def _tl_exact_blasts(
+    progress: float,
+    spans: list[tuple[int, int, str]],
+    context: RenderContext,
+    frame_duration: int,
+) -> str:
+    color, stroke_width = _tl_explosion_stroke(progress, context)
+    frames = sorted({0} | {edge for start, end, _ in spans for edge in (start, end)})
+    active: dict[int, list[str]] = {frame: [] for frame in frames}
+    for start, end, dots in spans:
+        for frame in frames[bisect_left(frames, start) : bisect_left(frames, end)]:
+            active[frame].append(dots)
+    values = ["".join(active[frame]) or _HIDDEN_PATH for frame in frames]
+    return (
+        f'<path d="{values[0]}" stroke="{color}" stroke-width="{stroke_width}">'
+        f'{_tl_discrete_track("d", frames, values, frame_duration)}</path>'
     )
 
-    pixels = img.load()
-    runs_by_alpha: dict[int, list[tuple[int, int, int]]] = {}
-    for y in range(canvas_h):
-        x = 0
-        while x < canvas_w:
-            _, _, _, alpha = pixels[x, y]
-            if alpha == 0:
-                x += 1
-                continue
 
-            start = x
-            while x < canvas_w:
-                _, _, _, next_alpha = pixels[x, y]
-                if next_alpha != alpha:
-                    break
-                x += 1
+def _tl_moving_blasts(
+    profile: tuple[float, ...],
+    members: list[_Blast],
+    context: RenderContext,
+    frame_count: int,
+    frame_duration: int,
+) -> list[str]:
+    """Play one shared burst animation at every start time of a profile."""
+    strokes = [_tl_explosion_stroke(progress, context) for progress in profile]
+    length = len(profile)
+    steps = [b - a for a, b in zip(profile, profile[1:]) if b > a]
+    duration = _tl_seconds(length, frame_duration)
 
-            run_width = x - start
-            local_x = start - anchor_x
-            local_y = y - anchor_y
-            runs_by_alpha.setdefault(alpha, []).append((local_x, local_y, run_width))
+    def shape(blast: _Blast) -> str:
+        radius = blast.state.max_radius * _EXPLOSION_UNITS
+        return _tl_dots(
+            (round(radius * math.cos(angle)), round(radius * math.sin(angle)))
+            for angle in sorted(blast.state.particle_angles)
+        )
 
     elements: list[str] = []
-    for alpha in sorted(runs_by_alpha, reverse=True):
-        runs = runs_by_alpha[alpha]
-        d = "".join(f"M{lx} {ly}h{w}v1h-{w}z" for lx, ly, w in runs)
-        if alpha >= 255:
-            elements.append(f'<path d="{d}"/>')
-        else:
-            elements.append(f'<path d="{d}" fill-opacity="{_tl_num(alpha / 255)}"/>')
+    for slot in _tl_pack_intervals(members, lambda blast: (blast.start, blast.start + length)):
+        held = slot[-1].start + length >= frame_count
+        last = profile[-1] if held else min(1.0, profile[-1] + steps[-1])
+        scales = ";".join(_tl_num(round(p / _EXPLOSION_UNITS, 5)) for p in (*profile, last))
+        begin = _tl_begin_list((blast.start for blast in slot), frame_duration)
+        shapes = [shape(blast) for blast in slot]
+        centers = [
+            " ".join(_tl_num(round(value, 2)) for value in _tl_blast_center(blast.state, context))
+            for blast in slot
+        ]
+        tracks = ""
+        if len(slot) > 1:
+            frames = [0, *(blast.start for blast in slot[1:])]
+            earliest = [0, *(blast.start + length for blast in slot[:-1])]
+            tracks = _tl_discrete_track("d", frames, shapes, frame_duration, earliest)
+            tracks += _tl_discrete_track(
+                "transform", frames, centers, frame_duration, earliest, kind="translate"
+            )
+        timing = f'begin="{begin}" dur="{duration}"'
+        # Even spacing would need no key times, but rounding in the browser can
+        # then leave a frame's exact start one phase behind.
+        phases = f'keyTimes="{_tl_discrete_key_times(range(length), length)}" calcMode="discrete"'
+        elements.append(
+            f'<path d="{shapes[0]}" transform="translate({centers[0]})" '
+            f'vector-effect="non-scaling-stroke">{tracks}'
+            f'<animateTransform attributeName="transform" type="scale" additive="sum" '
+            f'values="{scales}" {timing}/>'
+            f'<animate attributeName="stroke" values="{";".join(c for c, _ in strokes)}" '
+            f'{phases} {timing}/>'
+            f'<animate attributeName="stroke-width" values="{";".join(str(w) for _, w in strokes)}" '
+            f'{phases} {timing}/></path>'
+        )
     return elements
 
 
-def _tl_ship_center_x(context: RenderContext, ship_x: float) -> float:
-    x, _ = context.get_cell_position(ship_x, SHIP_POSITION_Y)
-    return x + context.cell_size / 2
+# Bullets
 
 
-def _tl_blend_hex_over_background(
-    foreground_rgb: tuple[int, int, int],
-    background_rgb: tuple[int, int, int],
-    alpha: float,
-) -> str:
-    a = min(1.0, max(0.0, alpha))
-    blended = (
-        int(round(foreground_rgb[0] * a + background_rgb[0] * (1.0 - a))),
-        int(round(foreground_rgb[1] * a + background_rgb[1] * (1.0 - a))),
-        int(round(foreground_rgb[2] * a + background_rgb[2] * (1.0 - a))),
+def _tl_bullet_symbol(context: RenderContext) -> str:
+    """Bullet glow and trail, painted in the same order as the raster renderer.
+
+    Every rectangle keeps its fractional offset so that it snaps to pixels on
+    its own, as it does in Pillow.
+    """
+    step = context.cell_size + context.cell_spacing
+    rects = [
+        ((i + 1) * BULLET_TRAIL_SPACING * step, 0.0, (i + 1) / BULLET_TRAILING_LENGTH / 2)
+        for i in range(BULLET_TRAILING_LENGTH)
+    ]
+    rects.extend((0.0, offset, fade) for offset, fade in ((0.6, 0.3), (0.4, 0.4), (0.2, 0.5), (0.0, 1.0)))
+    parts: list[str] = []
+    for center, offset, fade in rects:
+        # Bullets are centred on whole pixels, so columns are known up front.
+        left = math.floor(-0.5 - offset)
+        right = math.floor(0.5 + offset)
+        top = center - 4 - offset + _FLOOR_SHIFT
+        parts.append(
+            f'<rect x="{left}" y="{_tl_num(round(top, 2))}" width="{right - left + 1}" '
+            f'height="{_tl_num(round(9 + 2 * offset, 2))}" '
+            f'fill="{_tl_over_background(context.bullet_color, int(fade * 255), context)}"/>'
+        )
+    return "".join(parts)
+
+
+def _tl_bullet_elements(
+    flights: list[_Flight], context: RenderContext, frame_count: int, frame_duration: int
+) -> list[str]:
+    """Fly bullets along constant-speed paths in which distance stands for time.
+
+    Waiting between two shots is travel outside the canvas, so a slot needs no
+    key times and only one animation however many bullets it carries.
+    """
+    step = context.cell_size + context.cell_spacing
+    speed = max(
+        (abs(b - a) * step for flight in flights for a, b in zip(flight.ys, flight.ys[1:])),
+        default=float(step),
     )
-    return _tl_hex(blended)
+    if speed <= 0:
+        speed = float(step)
+
+    elements: list[str] = []
+    for slot in _tl_pack_intervals(
+        flights, lambda flight: (flight.start, flight.start + len(flight.ys))
+    ):
+        starts = [0, *(flight.start for flight in slot[_SHOTS_PER_PATH::_SHOTS_PER_PATH])]
+        motions: list[str] = []
+        for index, (start, end) in enumerate(zip(starts, [*starts[1:], frame_count])):
+            shots = slot[index * _SHOTS_PER_PATH : (index + 1) * _SHOTS_PER_PATH]
+            path = _tl_flight_path(shots, start, end, speed, context, frame_count)
+            motions.append(
+                f'<animateMotion path="{path}" begin="{_tl_begin_list([start], frame_duration)}" '
+                f'dur="{_tl_seconds(end - start, frame_duration)}"/>'
+            )
+        elements.append(f'<use href="#b">{"".join(motions)}</use>')
+    return elements
 
 
-def _tl_assign_compact_names_by_count(
-    counts: dict[_NameKey, int], reserved: set[str] | None = None
-) -> dict[_NameKey, str]:
-    if not counts:
-        return {}
-
-    ordered_keys = [key for key, _ in sorted(counts.items(), key=lambda item: (-item[1], str(item[0])))]
-    reserved_names = set() if reserved is None else set(reserved)
-    index = 0
-    names: dict[_NameKey, str] = {}
-
-    for key in ordered_keys:
-        while True:
-            candidate = _to_compact_name(index)
-            index += 1
-            if candidate in reserved_names:
-                continue
-            names[key] = candidate
-            break
-    return names
-
-
-def _tl_build_palette_class_maps(
-    fill_counts: dict[str, int], stroke_counts: dict[str, int]
-) -> tuple[dict[str, str], dict[str, str]]:
-    combined_counts: dict[tuple[str, str], int] = {}
-    for color, count in fill_counts.items():
-        combined_counts[("fill", color)] = count
-    for color, count in stroke_counts.items():
-        combined_counts[("stroke", color)] = count
-
-    combined_names = _tl_assign_compact_names_by_count(combined_counts)
-    fill_palette = {color: combined_names[("fill", color)] for color in fill_counts}
-    stroke_palette = {color: combined_names[("stroke", color)] for color in stroke_counts}
-    return fill_palette, stroke_palette
-
-
-def _tl_collect_enemy_fill_color_usage(
-    enemy_track_data: _EnemyTrackData,
+def _tl_flight_path(
+    shots: list[_Flight],
+    start: int,
+    end: int,
+    speed: float,
     context: RenderContext,
-) -> dict[str, int]:
-    """Collect approximate enemy color usage to assign compact class names."""
-    enemies_by_id = enemy_track_data.enemies_by_id
-    health_series_by_id = enemy_track_data.health_series_by_id
-    color_counts: dict[str, int] = {}
+    frame_count: int,
+) -> str:
+    """Path covering frames ``start`` to ``end`` at ``speed`` pixels per frame."""
+    # A paused bullet takes half a step and returns, ending the frame in place.
+    pause = f"v-{_tl_num(round(speed / 2, 3))}v{_tl_num(round(speed / 2, 3))}"
+    path: list[str] = []
+    travelled = 0.0
 
-    for enemy_id in sorted(enemies_by_id):
-        health_series = health_series_by_id[enemy_id]
+    def distance_to(frame: int) -> float:
+        # Rounding down keeps every jump on time; the next one absorbs the rest.
+        return math.floor(((frame - start) * speed - _MOTION_LEAD - travelled) * 10) / 10
 
-        initial_health = next((value for value in health_series if value is not None), None)
-        if initial_health is None:
-            continue
+    def wait_until(frame: int) -> None:
+        nonlocal travelled
+        gap = distance_to(frame)
+        if gap > 0:
+            path.append(f"M0-99h-{_tl_num(gap)}")
+            travelled += gap
 
-        fill_values: list[str] = [
-            _tl_hex(context.enemy_colors.get(initial_health, context.enemy_colors[1]))
+    for shot in shots:
+        wait_until(shot.start)
+        left, _ = context.get_cell_position(shot.x, 0)
+        ys = [
+            round(context.get_cell_position(0, y)[1] + context.cell_size // 2, 1) for y in shot.ys
         ]
-        previous: int | None = initial_health
-        for health in health_series:
-            if health is None:
-                previous = None
+        path.append(f"M{_tl_num(left + context.cell_size // 2)} {_tl_num(ys[0])}")
+        position = ys[0]
+        last = len(ys) - 1
+        held = shot.start + len(ys) >= frame_count
+        for index, y in enumerate(ys):
+            if index < last and ys[index + 1] != y or index == last and not held:
                 continue
-            if previous is None:
-                previous = health
-                continue
-            if health != previous:
-                fill_values.append(_tl_hex(context.enemy_colors.get(health, context.enemy_colors[1])))
-                previous = health
+            if position != y:
+                path.append(f"V{_tl_num(y)}")
+                travelled += abs(position - y)
+                position = y
+            path.append(pause)
+            travelled += speed
+        if not held:
+            rest = distance_to(shot.start + len(ys))
+            path.append(f"V{_tl_num(round(position - rest, 1))}")
+            travelled += rest
+    # The full length sets the pace, so close the path exactly.
+    path.append(f"M0-99h-{_tl_num(round((end - start) * speed - travelled, 3))}")
+    return "".join(path)
 
-        color_counts[fill_values[0]] = color_counts.get(fill_values[0], 0) + 1
-        if len(fill_values) > 1:
-            for color in fill_values:
-                color_counts[color] = color_counts.get(color, 0) + 1
 
-    return color_counts
+# Ship
 
 
-def _tl_collect_explosion_stroke_color_usage(
-    frames: list[SvgTimelineFrame],
-    context: RenderContext,
-    total_duration_ms: int,
-) -> dict[str, int]:
-    explosion_frames = [{explosion.id: explosion for explosion in frame.explosions} for frame in frames]
-    slot_tracks = _tl_build_object_slot_tracks(explosion_frames)
-    frame_times = [frame.time_ms for frame in frames]
-
-    bullet_rgb = context.bullet_color
-    background_rgb = context.background_color
-    color_counts: dict[str, int] = {}
-
-    for slot_track in slot_tracks:
-        first_active = next((state for state in slot_track if state is not None), None)
-        if first_active is None:
-            continue
-
-        default_progress = _tl_explosion_progress(first_active)
-        default_color = _tl_blend_hex_over_background(
-            bullet_rgb,
-            background_rgb,
-            _tl_explosion_fade(default_progress),
+def _tl_ship_element(xs: list[float], context: RenderContext, frame_duration: int) -> str:
+    y = context.get_cell_position(0.0, SHIP_POSITION_Y)[1]
+    times, positions = _tl_ship_breakpoints(xs)
+    centers = [
+        _tl_num(round(context.get_cell_position(x, 0)[0] + context.cell_size // 2, 2))
+        for x in positions
+    ]
+    animate = ""
+    if len(set(centers)) > 1:
+        animate = (
+            f'<animateTransform attributeName="transform" type="translate" additive="sum" '
+            f'values="{";".join(centers)}" keyTimes="{_tl_linear_key_times(times, times[-1])}" '
+            f'begin="{_CLOCK}" dur="{_tl_seconds(times[-1], frame_duration)}" fill="freeze"/>'
         )
+        base = f"translate({_FLOOR_SHIFT} {_tl_num(y)})"
+    else:
+        base = f"translate({centers[0]} {_tl_num(y)})"
+    return f'<g transform="{base}">{_tl_ship_shapes(context)}{animate}</g>'
 
-        stroke_color_values: list[str] = []
-        current_color = default_color
-        for explosion in slot_track:
-            if explosion is not None:
-                current_progress = _tl_explosion_progress(explosion)
-                current_color = _tl_blend_hex_over_background(
-                    bullet_rgb,
-                    background_rgb,
-                    _tl_explosion_fade(current_progress),
-                )
-            stroke_color_values.append(current_color)
 
-        times = [*frame_times, total_duration_ms]
-        stroke_color_values.append(stroke_color_values[-1])
-        stroke_color_times, stroke_color_values = _tl_compress_discrete_track(times, stroke_color_values)
-        stroke_color_times, stroke_color_values = _tl_pad_local_track(
-            stroke_color_times, stroke_color_values, total_duration_ms
+@lru_cache(maxsize=1)
+def _tl_ship_runs(height: int) -> dict[int, list[tuple[int, int, int, int]]]:
+    """Rasterise the ship once with Pillow and return pixel rectangles by alpha."""
+    wing_width = 8
+    margin = 10
+    image = Image.new("L", (2 * margin + 1, height + 2), 0)
+    draw = ImageDraw.Draw(image)
+    for alpha, side in ((128, -1), (128, 1)):
+        draw.polygon(
+            [
+                (margin + side * 2, height * 0.5),
+                (margin + side * wing_width, height * 0.8),
+                (margin + side * wing_width, height),
+                (margin + side * 2, height * 0.7),
+            ],
+            fill=alpha,
         )
+        outer = margin + side * wing_width
+        draw.rectangle(
+            [min(outer, outer + side), height * 0.5, max(outer, outer + side), height], fill=255
+        )
+    draw.polygon(
+        [(margin, 0), (margin - 3, height * 0.7), (margin, height), (margin + 3, height * 0.7)],
+        fill=255,
+    )
 
-        color_counts[stroke_color_values[0]] = color_counts.get(stroke_color_values[0], 0) + 1
-        for color in stroke_color_values:
-            color_counts[color] = color_counts.get(color, 0) + 1
-
-    return color_counts
-
-
-def _tl_palette_style(fill_palette: dict[str, str], stroke_palette: dict[str, str]) -> str:
-    if not fill_palette and not stroke_palette:
-        return ""
-
-    rules: list[str] = []
-    for color, class_name in sorted(fill_palette.items(), key=lambda item: item[1]):
-        rules.append(f".{class_name}{{fill:{color}}}")
-    for color, class_name in sorted(stroke_palette.items(), key=lambda item: item[1]):
-        rules.append(f".{class_name}{{stroke:{color}}}")
-    return "".join(rules)
-
-
-def _tl_round_to(value: float, step: float) -> float:
-    if step <= 0:
-        return value
-    return round(value / step) * step
+    rects: dict[int, list[tuple[int, int, int, int]]] = {}
+    open_runs: dict[tuple[int, int, int], int] = {}
+    for y in range(image.height):
+        runs: set[tuple[int, int, int]] = set()
+        if y < image.height - 1:
+            x = 0
+            for alpha, group in groupby(image.getpixel((px, y)) for px in range(image.width)):
+                width = len(list(group))
+                if alpha:
+                    runs.add((int(alpha), x - margin, width))
+                x += width
+        for run in [run for run in open_runs if run not in runs]:
+            top = open_runs.pop(run)
+            rects.setdefault(run[0], []).append((run[1], top, run[2], y - top))
+        for run in runs:
+            open_runs.setdefault(run, y)
+    return rects
 
 
-def _tl_num_step(value: float, step: float) -> str:
-    return _tl_num(_tl_round_to(value, step))
+def _tl_ship_shapes(context: RenderContext) -> str:
+    parts: list[str] = []
+    for alpha, rects in sorted(_tl_ship_runs(context.cell_size).items()):
+        data = "".join(f"M{x} {y}h{w}v{h}h-{w}z" for x, y, w, h in sorted(rects))
+        parts.append(
+            f'<path d="{data}" fill="{_tl_over_background(context.ship_color, alpha, context)}"/>'
+        )
+    return "".join(parts)
+
+
+@lru_cache(maxsize=256)
+def _tl_composite(
+    color: tuple[int, int, int], alpha: int, background: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    base = Image.new("RGBA", (1, 1), (*background, 255))
+    pixel = Image.alpha_composite(base, Image.new("RGBA", (1, 1), (*color, alpha))).getpixel((0, 0))
+    assert isinstance(pixel, tuple)
+    return pixel[0], pixel[1], pixel[2]
+
+
+def _tl_over_background(color: tuple[int, int, int], alpha: int, context: RenderContext) -> str:
+    """Opaque equivalent of a translucent colour.
+
+    The raster renderer overwrites its overlay instead of blending into it, so
+    translucent shapes only ever mix with the background.
+    """
+    return _tl_hex(_tl_composite(color, alpha, context.background_color))
 
 
 def _tl_watermark_element(width: int, height: int) -> str:
     font = ImageFont.load_default()
     left, top, right, bottom = font.getbbox(WATERMARK_TEXT)
-    text_width = right - left
-    text_height = bottom - top
-    x = width - text_width - 5 + left
-    y = height - text_height - 5 + top
+    x = width - (right - left) - 5 + left
+    y = height - (bottom - top) - 5 + top
     return (
-        f'<text x="{x}" y="{y}" dominant-baseline="text-before-edge" '
+        f'<text x="{_tl_num(x)}" y="{_tl_num(y)}" dominant-baseline="text-before-edge" '
         f'font-family="Aileron, sans-serif" font-size="10px" fill="#646464" '
-        f'fill-opacity="{_tl_num(128/255)}">{WATERMARK_TEXT}</text>'
+        f'fill-opacity="{_tl_num(128 / 255)}">{WATERMARK_TEXT}</text>'
     )

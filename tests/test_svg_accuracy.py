@@ -1,0 +1,280 @@
+"""Decode generated SVGs and compare every object with the source frames."""
+
+import math
+import random
+
+import pytest
+from gh_space_shooter.game import ColumnStrategy, RandomStrategy, RowStrategy
+from gh_space_shooter.game.animator import Animator
+from gh_space_shooter.game.render_context import RenderContext
+from gh_space_shooter.game.svg_timeline import (
+    BulletFrameState,
+    EnemyFrameState,
+    StarFrameState,
+    StarTemplateState,
+    SvgTimelineFrame,
+)
+from gh_space_shooter.output import SvgOutputProvider
+from gh_space_shooter.output._svg_shared import _tl_hex
+
+from smil import SVG, dots, motion_at, numbers, parse, value_at
+
+CONTEXT = RenderContext.darkmode()
+STEP = CONTEXT.cell_size + CONTEXT.cell_spacing
+# Sampling a hair after the frame start avoids floating point ties only.
+NUDGE = 1e-6
+
+
+def _contributions(density: float) -> dict:
+    rng = random.Random(5)
+    return {
+        "username": "test",
+        "total_contributions": 0,
+        "weeks": [
+            {
+                "days": [
+                    {
+                        "level": rng.randint(1, 4) if rng.random() < density else 0,
+                        "date": "",
+                        "count": 0,
+                    }
+                    for _ in range(7)
+                ]
+            }
+            for _ in range(52)
+        ],
+    }
+
+
+def _game(strategy, fps=40, density=0.15, max_frames=None):
+    random.seed(11)
+    animator = Animator(_contributions(density), strategy, fps=fps)
+    provider = SvgOutputProvider()
+    frames = list(provider.frame_stream(animator, max_frames))
+    return frames, 1000 // fps
+
+
+def _px(value: float) -> float:
+    return CONTEXT.padding + value * STEP
+
+
+class Decoded:
+    def __init__(self, frames, duration):
+        self.frames = frames
+        self.duration = duration
+        self.root = parse(SvgOutputProvider().encode(iter(frames), duration))
+        self.loop = len(frames) * duration / 1000
+        scene = self.root.find(f"{SVG}g")
+        self.stars = [
+            path
+            for path in scene.findall(f"{SVG}path")
+            if path.get("d", "").startswith("M0 -0.49") or path.find(f"{SVG}animateMotion") is not None
+        ]
+        self.bullets = scene.findall(f"{SVG}use")
+        groups = scene.findall(f"{SVG}g")
+        self.ship = groups[-1]
+        self.explosions = [
+            path for g in groups if g.get("stroke-linecap") for path in g.findall(f"{SVG}path")
+        ]
+        self.enemies = [
+            (g, path)
+            for g in groups
+            if not g.get("stroke-linecap") and g is not self.ship
+            for path in g.findall(f"{SVG}path")
+        ]
+        self.enemies += [
+            (None, path)
+            for path in scene.findall(f"{SVG}path")
+            if "h11v1h1v11" in path.get("d", "")
+        ]
+
+    def time(self, index):
+        return index * self.duration / 1000 + NUDGE
+
+    def enemies_at(self, index):
+        now = self.time(index)
+        shown = {}
+        for group, path in self.enemies:
+            if group is not None and value_at(group, "display", now, self.loop) == "none":
+                continue
+            fill = value_at(path, "fill", now, self.loop)
+            if fill != "#0000":
+                x, y = numbers(path.get("d"))[:2]
+                shown[(x - 1, y)] = fill
+        return shown
+
+    def bullets_at(self, index):
+        points = (motion_at(use, self.time(index), self.loop) for use in self.bullets)
+        return sorted(point for point in points if point and point[1] > -98)
+
+    def explosions_at(self, index):
+        """Active explosions as (centre or None, colour, width, dots)."""
+        now = self.time(index)
+        found = []
+        for path in self.explosions:
+            points = dots(value_at(path, "d", now, self.loop))
+            stroke = value_at(path, "stroke", now, self.loop)
+            if not stroke or not points:
+                continue
+            width = int(value_at(path, "stroke-width", now, self.loop))
+            if path.get("vector-effect"):
+                center = value_at(path, "transform", now, self.loop, "translate")
+                cx, cy = numbers(center or path.get("transform"))
+                scale = float(value_at(path, "transform", now, self.loop, "scale"))
+                points = [(cx + x * scale, cy + y * scale) for x, y in points]
+                found.extend((stroke, width, x, y, 1.1) for x, y in points)
+            else:
+                found.extend((stroke, width, x, y, 0.0) for x, y in points)
+        return found
+
+
+GAMES = {
+    "column": lambda: _game(ColumnStrategy()),
+    "row": lambda: _game(RowStrategy(), fps=25),
+    "random": lambda: _game(RandomStrategy()),
+    "busy": lambda: _game(RandomStrategy(), fps=20, density=0.6, max_frames=600),
+    "cut": lambda: _game(RandomStrategy(), density=0.6, max_frames=137),
+    "single frame": lambda: _game(ColumnStrategy(), max_frames=1),
+    "no enemies": lambda: _game(ColumnStrategy(), density=0.0),
+}
+
+
+@pytest.fixture(scope="module", params=GAMES)
+def game(request):
+    return Decoded(*GAMES[request.param]())
+
+
+def test_enemies_match_every_frame(game):
+    for index, frame in enumerate(game.frames):
+        expected = {
+            (_px(enemy.x), _px(enemy.y)): _tl_hex(CONTEXT.enemy_colors[enemy.health])
+            for enemy in frame.enemies
+        }
+        assert game.enemies_at(index) == expected, index
+
+
+def test_bullets_match_every_frame(game):
+    for index, frame in enumerate(game.frames):
+        expected = sorted((_px(b.x) + 6, _px(b.y) + 6) for b in frame.bullets)
+        actual = game.bullets_at(index)
+        assert len(actual) == len(expected), index
+        for (ax, ay), (ex, ey) in zip(actual, expected):
+            assert ax == ex
+            assert ay == pytest.approx(ey, abs=0.25), index
+
+
+def test_ship_matches_every_frame(game):
+    for index, frame in enumerate(game.frames):
+        offset = value_at(game.ship, "transform", game.time(index), game.loop, "translate")
+        x = numbers(offset or game.ship.get("transform"))[0]
+        assert x == pytest.approx(_px(frame.ship_x) + 6, abs=0.1), index
+
+
+def test_explosions_match_every_frame(game):
+    for index, frame in enumerate(game.frames):
+        actual = game.explosions_at(index)
+        expected = []
+        for explosion in frame.explosions:
+            progress = explosion.elapsed_time / explosion.duration
+            width = 2 * (int((1 - progress * 0.5) * 3) + 1) + 1
+            for angle in explosion.particle_angles:
+                distance = progress * explosion.max_radius
+                expected.append(
+                    (
+                        width,
+                        int(_px(explosion.x) + 6 + distance * math.cos(angle)),
+                        int(_px(explosion.y) + 6 + distance * math.sin(angle)),
+                    )
+                )
+        for width, ex, ey in expected:
+            assert any(
+                width == w and abs(x - ex) <= slack and abs(y - ey) <= slack
+                for _, w, x, y, slack in actual
+            ), (index, width, ex, ey, actual)
+        for _, w, x, y, slack in actual:
+            assert any(
+                width == w and abs(x - ex) <= slack and abs(y - ey) <= slack
+                for width, ex, ey in expected
+            ), (index, w, x, y, expected)
+
+
+def test_stars_match_until_the_final_hold(game):
+    moving = len(game.frames)
+    while moving > 1 and game.frames[moving - 1].stars == game.frames[moving - 2].stars:
+        moving -= 1
+    for index in range(0, moving, 3):
+        for path, (x, y) in zip(game.stars, game.frames[index].stars, strict=True):
+            position = motion_at(path, game.time(index), game.loop)
+            if position is None:
+                position = tuple(numbers(path.get("transform")))
+            assert position[0] == math.floor(_px(x))
+            assert position[1] == pytest.approx(_px(y), abs=0.2), index
+
+
+def test_star_cycles_close_without_a_jump(game):
+    for path in game.stars:
+        motion = path.find(f"{SVG}animateMotion")
+        if motion is None:
+            continue
+        period = float(motion.get("dur"))
+        start = motion_at(path, 0.0, game.loop)
+        end = motion_at(path, period - 1e-6, game.loop)
+        assert end == pytest.approx(start, abs=0.02)
+
+
+def _frame(index, **changes):
+    values = dict(
+        width=860,
+        height=230,
+        time_ms=index * 25,
+        watermark=False,
+        ship_x=0.0,
+        stars=(),
+        enemies=(),
+        bullets=(),
+        explosions=(),
+    )
+    return SvgTimelineFrame(**{**values, **changes})
+
+
+def test_irregular_star_falls_back_to_sampled_track():
+    ys = [1.0, 1.5, 1.6, 3.0, 0.5, 0.9, 2.0]
+    frames = [
+        _frame(
+            i,
+            stars=(StarFrameState(3.0 + (i > 3), y),),
+            star_templates=(StarTemplateState(1, 0.5),) if i == 0 else (),
+        )
+        for i, y in enumerate(ys)
+    ]
+    decoded = Decoded(frames, 25)
+    for index, frame in enumerate(frames):
+        text = value_at(decoded.stars[0], "transform", decoded.time(index), decoded.loop, "translate")
+        x, y = numbers(text)
+        assert (x, y) == pytest.approx((_px(frame.stars[0][0]), _px(frame.stars[0][1])), abs=0.2)
+
+
+def test_paused_bullet_keeps_its_position():
+    ys = [9.0, 8.5, 8.0, 8.0, 7.5, 7.5, 7.5, 7.0]
+    frames = [_frame(i, bullets=(BulletFrameState(0, 4, y),)) for i, y in enumerate(ys)]
+    frames += [_frame(len(ys)), _frame(len(ys) + 1, bullets=(BulletFrameState(1, 5, 9.0),))]
+    test_bullets_match_every_frame(Decoded(frames, 25))
+
+
+def test_enemy_hit_on_last_frame():
+    before = (EnemyFrameState("0:0", 0, 0, 2), EnemyFrameState("1:0", 1, 0, 1))
+    frames = [
+        _frame(0, enemies=before),
+        _frame(1, enemies=before),
+        _frame(2, enemies=(EnemyFrameState("0:0", 0, 0, 1),)),
+    ]
+    test_enemies_match_every_frame(Decoded(frames, 25))
+
+
+def test_star_count_must_not_change():
+    frames = [
+        _frame(0, stars=(StarFrameState(1, 1),), star_templates=(StarTemplateState(1, 1.0),)),
+        _frame(1),
+    ]
+    with pytest.raises(ValueError, match="star position count"):
+        SvgOutputProvider().encode(iter(frames), 25)

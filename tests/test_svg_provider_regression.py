@@ -1,11 +1,10 @@
 """Regression tests for SVG provider internals and structural output behavior."""
 
+from dataclasses import replace
 import xml.etree.ElementTree as ET
-from unittest.mock import patch
 
 from gh_space_shooter.game.svg_timeline import (
     BulletFrameState,
-    EnemyFrameState,
     SvgTimelineFrame,
 )
 from gh_space_shooter.game import ColumnStrategy
@@ -13,11 +12,6 @@ from gh_space_shooter.game.animator import Animator
 from gh_space_shooter.output import SvgOutputProvider
 from gh_space_shooter.animation_pipeline import encode_animation
 from gh_space_shooter.output._svg_entity_minifier import _tl_entity_minify
-from gh_space_shooter.output._svg_timeline_encoder import (
-    _tl_collect_enemy_track_data,
-    _tl_encode_svg_timeline_sequence_with_enemy_groupings,
-    encode_svg_timeline_sequence,
-)
 
 
 def _assert_valid_svg_xml(markup: str | bytes) -> ET.Element:
@@ -65,24 +59,19 @@ def test_entity_minifier_only_applies_when_savings_positive() -> None:
     )
 
 
-def test_entity_minifier_prefix_rewrites_preserve_xml_values() -> None:
-    prefix = ";".join(str(index) for index in range(1, 25))
-    value_one = f"{prefix};101"
-    value_two = f"{prefix};202"
-    key_times_one = f"{prefix};303"
-    key_times_two = f"{prefix};404"
-    original = (
-        '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg">'
-        f'<g values="{value_one}"/><g values="{value_two}"/>'
-        f'<g keyTimes="{key_times_one}"/><g keyTimes="{key_times_two}"/>'
-        "</svg>"
+def test_entity_minifier_expands_named_entities_and_drops_unused_ones() -> None:
+    shape = "h11v1h1v11h-1v1h-11v-1h-1v-11h1z"
+    markup = (
+        '<svg xmlns="http://www.w3.org/2000/svg">'
+        '<path d="M1 0&z;"/><path d="M9 0&z;"/><path d="M1 0&z;"/><path d="M1 0&z;"/></svg>'
     )
+    expanded = markup.replace("&z;", shape)
 
-    minimized = _tl_entity_minify(original)
+    minimized = _tl_entity_minify(markup, {"z": shape, "unused": "value"})
 
-    assert len(minimized) < len(original)
-    _assert_valid_svg_xml(minimized)
-    assert _xml_semantic_signature(minimized) == _xml_semantic_signature(original)
+    assert "unused" not in minimized
+    assert len(minimized) < len(expanded)
+    assert _xml_semantic_signature(minimized) == _xml_semantic_signature(expanded)
 
 
 def test_timeline_svg_linear_bullet_track_compresses_size() -> None:
@@ -118,89 +107,14 @@ def test_timeline_svg_linear_bullet_track_compresses_size() -> None:
         )
 
     optimized = provider.encode(iter(frames), frame_duration=25)
-
-    def _identity_points(
-        points: list[tuple[float, float]],
-        times: list[int],
-        forced_indices: set[int],
-    ) -> tuple[list[tuple[float, float]], list[int]]:
-        _ = forced_indices
-        return points, times
-
-    with patch(
-        "gh_space_shooter.output._svg_timeline_encoder._tl_compress_points_with_forced",
-        side_effect=_identity_points,
-    ):
-        uncompressed_points = provider.encode(iter(frames), frame_duration=25)
-
-    assert len(optimized) < len(uncompressed_points)
-
-
-def test_timeline_svg_picks_smaller_enemy_grouping_variant() -> None:
-    enemies = tuple(
-        EnemyFrameState(id=f"{x}:2", x=x, y=2, health=2)
-        for x in range(52)
+    without_bullets = provider.encode(
+        iter([replace(frame, bullets=()) for frame in frames]), frame_duration=25
     )
-    frames = [
-        SvgTimelineFrame(
-            width=900,
-            height=220,
-            time_ms=0,
-            watermark=False,
-            ship_x=25.0,
-            stars=(),
-            enemies=enemies,
-            bullets=(),
-            explosions=(),
-        )
-    ]
 
-    column_only = _tl_encode_svg_timeline_sequence_with_enemy_groupings(
-        frames, frame_duration=25, enemy_groupings=("column",)
-    )
-    row_only = _tl_encode_svg_timeline_sequence_with_enemy_groupings(
-        frames, frame_duration=25, enemy_groupings=("row",)
-    )
-    adaptive = encode_svg_timeline_sequence(frames, frame_duration=25)
-
-    assert len(adaptive) <= len(column_only)
-    assert len(adaptive) <= len(row_only)
-
-
-def test_enemy_tracks_preserve_health_and_presence_across_frames() -> None:
-    frames = [
-        SvgTimelineFrame(
-            width=100,
-            height=100,
-            time_ms=0,
-            watermark=False,
-            ship_x=0.0,
-            stars=(),
-            enemies=(
-                EnemyFrameState(id="0:1", x=0, y=1, health=3),
-                EnemyFrameState(id="1:2", x=1, y=2, health=2),
-            ),
-            bullets=(),
-            explosions=(),
-        ),
-        SvgTimelineFrame(
-            width=100,
-            height=100,
-            time_ms=40,
-            watermark=False,
-            ship_x=0.0,
-            stars=(),
-            enemies=(EnemyFrameState(id="0:1", x=0, y=1, health=1),),
-            bullets=(),
-            explosions=(),
-        ),
-    ]
-
-    tracks = _tl_collect_enemy_track_data(frames)
-
-    assert tracks.frame_times == [0, 40]
-    assert tracks.enemies_by_id == {"0:1": (0, 1), "1:2": (1, 2)}
-    assert tracks.health_series_by_id == {"0:1": [3, 1], "1:2": [2, None]}
+    # 13 straight flights of 60 frames each: a few dozen bytes per shot.
+    shots = 13
+    fixed_markup = 1200
+    assert len(optimized) - len(without_bullets) < fixed_markup + shots * 40
 
 
 def test_svg_provider_uses_timeline_frames_in_shared_pipeline(empty_contribution_data) -> None:
