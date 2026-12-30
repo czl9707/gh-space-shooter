@@ -15,7 +15,6 @@ restarts itself, so an animation is only active while it has something to do.
 Stars run on their own cycles and keep drifting when the game loops.
 """
 
-from bisect import bisect_left
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -48,6 +47,10 @@ from ._svg_tracks import (
 # covered. Moving fractional geometry back by just under half a pixel makes
 # both pick the same pixels.
 _FLOOR_SHIFT = -0.49
+# Pillow truncates both edges of a star and of a bullet's glow, so these sit a
+# little to either side of that. The values give the fewest differing pixels.
+_STAR_SHIFT = -0.52
+_BULLET_SHIFT = -0.45
 # Row at which stars reappear after leaving the canvas.
 _STAR_TOP = -2
 # Breaks ties for geometry whose edges land exactly on a pixel centre.
@@ -73,7 +76,6 @@ _SHIP_WAIT_SHRINK = 100000
 _MIN_SHARED_PASSES = 6
 
 _CLOCK = "m.begin"
-_HIDDEN_PATH = "M0 0"
 # Chromium ignores animations of ``fill`` to ``none``.
 _GONE = "#0000"
 
@@ -236,7 +238,7 @@ def _tl_star_elements(
         return []
     entities.update((reference[1:-1], text) for text, reference in shared.items())
     # Path coordinates start at the row where stars reappear.
-    top = _tl_num(round(context.get_cell_position(0, _STAR_TOP)[1] + _FLOOR_SHIFT, 2))
+    top = _tl_num(round(context.get_cell_position(0, _STAR_TOP)[1] + _STAR_SHIFT, 2))
     return [f'<g transform="translate(0 {top})">{"".join(elements)}</g>']
 
 
@@ -669,7 +671,7 @@ def _tl_bullet_symbol(context: RenderContext) -> str:
         # Bullets are centred on whole pixels, so columns are known up front.
         left = math.floor(-0.5 - offset)
         right = math.floor(0.5 + offset)
-        top = center - 4 - offset + _FLOOR_SHIFT
+        top = center - 4 - offset + _BULLET_SHIFT
         parts.append(
             f'<rect x="{left}" y="{_tl_num(round(top, 2))}" width="{right - left + 1}" '
             f'height="{_tl_num(round(9 + 2 * offset, 2))}" '
